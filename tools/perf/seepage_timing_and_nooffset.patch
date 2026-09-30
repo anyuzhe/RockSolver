@@ -1,0 +1,91 @@
+--- src/seepage.cpp	2026-09-28 06:01:55
++++ build/native-release/seepage_timing_20260930.cpp	2026-09-30 14:47:47
+@@ -1,3 +1,6 @@
++#include <cstdlib>
++#include <chrono>
++#include <fstream>
+ #include "rocksolver/rocksolver.hpp"
+ 
+ #include <algorithm>
+@@ -1555,6 +1558,9 @@
+             static_cast<double>(++step_index)*config.time_step_s);
+         const double dt=next_time-time;
+         const RockModel step_start=model;
++        const auto step_t0=std::chrono::steady_clock::now();
++        double tm_flowpred=0.0,tm_fluid=0.0,tm_mech=0.0;int iters_done=0,mech_calls=0;
++        const auto secs=[](std::chrono::steady_clock::time_point a){return std::chrono::duration<double>(std::chrono::steady_clock::now()-a).count();};
+         const auto step_storage=storage_at(step_start);
+         auto storage_guess=step_storage;
+         const double largest_modulus=*std::max_element(step_storage.zone_modulus_pa.begin(),
+@@ -1568,10 +1574,13 @@
+             RockModel flow_only_model=step_start;
+             flow_only_model.config.seepage.duration_s=dt;
+             flow_only_model.config.seepage.time_step_s=dt;
+-            return solve_transient_saturated_impl(
++            const auto t_fp=std::chrono::steady_clock::now();
++            auto fp_result=solve_transient_saturated_impl(
+                 flow_only_model,&step_start.hydraulic.head_m,&zero_strain,time,
+                 config.evolving_porosity_storage?&storage.zone_modulus_pa:nullptr,
+                 config.evolving_porosity_storage?&step_storage.zone_modulus_pa:nullptr);
++            tm_flowpred+=secs(t_fp);
++            return fp_result;
+         };
+         auto fluid_only=flow_predictor(storage_guess);
+         if(!fluid_only.converged)
+@@ -1588,10 +1597,13 @@
+             RockModel flow_model=step_start;
+             flow_model.config.seepage.duration_s=dt;
+             flow_model.config.seepage.time_step_s=dt;
++            iters_done=iteration+1;
++            const auto t_fl=std::chrono::steady_clock::now();
+             const auto fluid=solve_transient_saturated_impl(
+                 flow_model,&step_start.hydraulic.head_m,&strain_guess,time,
+                 config.evolving_porosity_storage?&storage_guess.zone_modulus_pa:nullptr,
+                 config.evolving_porosity_storage?&step_storage.zone_modulus_pa:nullptr);
++            tm_fluid+=secs(t_fl);
+             if(!fluid.converged)
+                 throw std::runtime_error("bidirectional fluid step did not converge");
+             RockModel mechanical_model=step_start;
+@@ -1616,9 +1628,12 @@
+                 }
+                 cell_strain/=cell_volume;
+                 cell_modulus/=cell_volume;
+-                const double offset=config.biot_coefficient*mechanical_pressure+
++                double offset=config.biot_coefficient*mechanical_pressure+
+                     config.biot_coefficient*config.biot_coefficient*
+                         cell_modulus*cell_strain;
++                // EXPERIMENT (diagnostic variant, not production): env ROCK_EXPERIMENT_NO_BIOT_OFFSET=1
++                // drops the FLAC-style mechanical offset so total stress carries only -alpha*(p_new-p_old).
++                if(std::getenv("ROCK_EXPERIMENT_NO_BIOT_OFFSET"))offset=0.0;
+                 for(const auto zi:subzones)
+                     for(int axis=0;axis<3;++axis)
+                         mechanical_model.zones[zi].stress_pa[axis]+=offset;
+@@ -1633,8 +1648,12 @@
+                 storage_guess.zone_modulus_pa==step_storage.zone_modulus_pa;
+             auto result=previous_result;
+             if(unchanged)mechanical_model.hydraulic=fluid;
+-            else result=continue_hydraulic_stage(
+-                mechanical_model,previous_result,fluid,model.config.solver,progress);
++            else {
++                const auto t_me=std::chrono::steady_clock::now();
++                result=continue_hydraulic_stage(
++                    mechanical_model,previous_result,fluid,model.config.solver,progress);
++                tm_mech+=secs(t_me);++mech_calls;
++            }
+             if(!result.converged)
+                 throw std::runtime_error("bidirectional mechanical step did not converge");
+             double difference=0.0,magnitude=0.0;
+@@ -1742,6 +1761,13 @@
+                 strain_guess[zi]+=relaxation*(new_strain[zi]-strain_guess[zi]);
+             if(config.evolving_porosity_storage)storage_guess=updated_storage;
+         }
++        if(accepted){
++            if(const char* tl=std::getenv("ROCK_TIMING_LOG")){
++                std::ofstream tf(tl,std::ios::app);
++                tf<<step_index<<","<<time+dt<<","<<iters_done<<","<<mech_calls<<","<<previous_result.total_cycles
++                  <<","<<tm_flowpred<<","<<tm_fluid<<","<<tm_mech<<","<<secs(step_t0)<<"\n";
++            }
++        }
+         if(!accepted){
+             std::ostringstream message;
+             message<<std::setprecision(12)<<"bidirectional Biot iteration did not converge within couplingMaxIterations at t="

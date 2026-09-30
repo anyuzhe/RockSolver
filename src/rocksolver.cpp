@@ -89,7 +89,7 @@ std::array<std::array<double, 3>, 3> inverse(
              }}};
 }
 
-TetGeometry tetra_geometry(const RockModel& model, const Zone& zone) {
+TetGeometry tetra_geometry_compute(const RockModel& model, const Zone& zone) {
     const Vec3& p0 = model.nodes[zone.nodes[0]].position;
     const Vec3& p1 = model.nodes[zone.nodes[1]].position;
     const Vec3& p2 = model.nodes[zone.nodes[2]].position;
@@ -110,6 +110,33 @@ TetGeometry tetra_geometry(const RockModel& model, const Zone& zone) {
                              geometry.gradients[3]) *
                             -1.0;
     return geometry;
+}
+
+// Performance cache (no numerical change): node positions and zone connectivity
+// are constant during one equilibrate() call, so each zone's geometry is computed
+// once, lazily, and reused by every cycle.
+struct GeometryCache {
+    const RockModel* model{nullptr};
+    const Zone* first{nullptr};
+    std::size_t count{0};
+    std::vector<TetGeometry> geometry;
+    std::vector<char> ready;
+};
+thread_local GeometryCache* g_geometry_cache = nullptr;
+
+TetGeometry tetra_geometry(const RockModel& model, const Zone& zone) {
+    GeometryCache* cache = g_geometry_cache;
+    if (cache && cache->model == &model && cache->count > 0 &&
+        !std::less<const Zone*>{}(&zone, cache->first) &&
+        std::less<const Zone*>{}(&zone, cache->first + cache->count)) {
+        const std::size_t index = static_cast<std::size_t>(&zone - cache->first);
+        if (!cache->ready[index]) {
+            cache->geometry[index] = tetra_geometry_compute(model, zone);
+            cache->ready[index] = 1;
+        }
+        return cache->geometry[index];
+    }
+    return tetra_geometry_compute(model, zone);
 }
 
 std::array<double, 3> principal_values(const std::array<double, 6>& stress) {
@@ -171,12 +198,22 @@ std::array<double, 6> total_zone_strain(const RockModel& model,
     return strain;
 }
 
-std::vector<std::array<double, 6>> nodal_mixed_strains(
-    const RockModel& model) {
-    std::vector<std::array<double, 6>> strains(model.zones.size());
-    std::vector<double> nodal_mean(model.nodes.size(), 0.0);
-    std::vector<double> nodal_volume(model.nodes.size(), 0.0);
-    std::vector<double> volumes(model.zones.size(), 0.0);
+struct NodalMixedScratch {
+    std::vector<double> nodal_mean, nodal_volume, volumes;
+};
+
+// Same arithmetic as before; buffers are reused across cycles instead of
+// being reallocated every cycle.
+void nodal_mixed_strains_into(const RockModel& model,
+                              std::vector<std::array<double, 6>>& strains,
+                              NodalMixedScratch& scratch) {
+    strains.assign(model.zones.size(), std::array<double, 6>{});
+    scratch.nodal_mean.assign(model.nodes.size(), 0.0);
+    scratch.nodal_volume.assign(model.nodes.size(), 0.0);
+    scratch.volumes.assign(model.zones.size(), 0.0);
+    std::vector<double>& nodal_mean = scratch.nodal_mean;
+    std::vector<double>& nodal_volume = scratch.nodal_volume;
+    std::vector<double>& volumes = scratch.volumes;
 
     // FLAC3D NMD first volume-weights each surrounding Tet4 mean strain at
     // every node.  Mean strain is trace(epsilon)/3; engineering shear terms
@@ -213,7 +250,6 @@ std::vector<std::array<double, 6>> nodal_mixed_strains(
         strains[zi][1] += correction;
         strains[zi][2] += correction;
     }
-    return strains;
 }
 
 const MaterialParameters& zone_material(const RockModel& model, const Zone& zone) {
@@ -564,7 +600,16 @@ Vec3 zone_centroid(const RockModel& model, const Zone& zone) {
     return center * 0.25;
 }
 
-void add_far_field_forces(RockModel& model) {
+struct FarFieldEntry {
+    std::size_t node;
+    Vec3 force;
+    double reference;
+};
+
+// Builds the far-field nodal contributions in the exact order the original loop
+// applied them; add_far_field_entries replays them (bit-identical accumulation).
+std::vector<FarFieldEntry> far_field_entries(const RockModel& model) {
+    std::vector<FarFieldEntry> entries;
     const std::array<double, 3> normal_stress{
         model.config.initial_stress_x_pa,
         model.config.initial_stress_y_pa,
@@ -573,7 +618,7 @@ void add_far_field_forces(RockModel& model) {
     if (std::abs(normal_stress[0]) + std::abs(normal_stress[1]) +
             std::abs(normal_stress[2]) <
         1.0) {
-        return;
+        return entries;
     }
     Vec3 low = model.nodes.front().position;
     Vec3 high = low;
@@ -654,10 +699,17 @@ void add_far_field_forces(RockModel& model) {
                             normal_stress[1] * normal.y,
                             normal_stress[2] * normal.z};
         const Vec3 nodal_force = traction * (0.5 * twice_area * item.weight / 3.0);
-        for (const std::size_t node : face) {
-            model.nodes[node].force += nodal_force;
-            model.nodes[node].force_reference += norm(nodal_force);
-        }
+        for (const std::size_t node : face)
+            entries.push_back({node, nodal_force, norm(nodal_force)});
+    }
+    return entries;
+}
+
+void add_far_field_entries(RockModel& model,
+                           const std::vector<FarFieldEntry>& entries) {
+    for (const FarFieldEntry& entry : entries) {
+        model.nodes[entry.node].force += entry.force;
+        model.nodes[entry.node].force_reference += entry.reference;
     }
 }
 
@@ -797,6 +849,19 @@ void deactivate_tunnel_segment(RockModel& model, double start, double end) {
 StageResult equilibrate(RockModel& model, const std::string& name,
                         int stage_index, int stage_count,
                         const ProgressCallback& progress) {
+    GeometryCache geometry_cache;
+    geometry_cache.model = &model;
+    geometry_cache.first = model.zones.data();
+    geometry_cache.count = model.zones.size();
+    geometry_cache.geometry.resize(model.zones.size());
+    geometry_cache.ready.assign(model.zones.size(), 0);
+    struct GeometryCacheGuard {
+        GeometryCache* previous;
+        explicit GeometryCacheGuard(GeometryCache* cache) : previous(g_geometry_cache) {
+            g_geometry_cache = cache;
+        }
+        ~GeometryCacheGuard() { g_geometry_cache = previous; }
+    } geometry_cache_guard(&geometry_cache);
     const auto pore_pressure = zone_pore_pressures(model);
     reset_mass(model);
     const auto water_faces=external_water_faces(model);
@@ -832,6 +897,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                std::abs(model.nodes[i].velocity.z-initial_v)>1.0e-9)
                 throw std::invalid_argument("rigid top platen requires initially tied vertical state");
     }
+    const std::vector<FarFieldEntry> far_field = far_field_entries(model);
+    std::vector<std::array<double, 6>> mixed_strain;
+    NodalMixedScratch mixed_scratch;
     const double pseudo_dt = std::clamp(model.config.solver.time_step_scale,
         1.0e-4, model.config.solver.flac3d7_static_mass ? 1.0 : 0.95);
     const double local_damping =
@@ -849,11 +917,11 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             node.force_reference =
                 std::abs(node.mass_kg * model.config.gravity_m_s2);
         }
-        add_far_field_forces(model);
+        add_far_field_entries(model, far_field);
         add_external_water_forces(model,water_faces);
-        std::vector<std::array<double, 6>> mixed_strain;
+        mixed_strain.clear();
         if (model.config.solver.nodal_mixed_discretization) {
-            mixed_strain = nodal_mixed_strains(model);
+            nodal_mixed_strains_into(model, mixed_strain, mixed_scratch);
         }
         if (!model.physical_cells.empty()) {
             if (mixed_strain.empty()) {

@@ -698,6 +698,68 @@ void compute_diagnostics(const MaterialParameters& material, double volume_m3,
 
 }  // namespace
 
+namespace {
+// Performance memo (no numerical change): compliance_matrix + invert6 are pure
+// functions of (E, nu, active-joint work values). Repeated calls with bit-identical
+// inputs return the bit-identical stored tangent instead of re-inverting 6x6.
+struct TangentCacheEntry {
+    std::array<double, 24> key{};
+    int used{0};
+    bool valid{false};
+    Matrix6 tangent{};
+};
+constexpr int kTangentCacheSize = 8;
+thread_local std::array<TangentCacheEntry, kTangentCacheSize> g_tangent_cache;
+thread_local int g_tangent_cache_next = 0;
+
+bool tangent_cache_lookup(const std::array<double, 24>& key, int used,
+                          Matrix6& tangent) {
+    for (const TangentCacheEntry& entry : g_tangent_cache) {
+        if (!entry.valid || entry.used != used) continue;
+        bool same = true;
+        for (int i = 0; i < used; ++i)
+            if (!(entry.key[i] == key[i])) { same = false; break; }
+        if (same) { tangent = entry.tangent; return true; }
+    }
+    return false;
+}
+
+void tangent_cache_store(const std::array<double, 24>& key, int used,
+                         const Matrix6& tangent) {
+    TangentCacheEntry& entry = g_tangent_cache[g_tangent_cache_next];
+    g_tangent_cache_next = (g_tangent_cache_next + 1) % kTangentCacheSize;
+    entry.key = key;
+    entry.used = used;
+    entry.tangent = tangent;
+    entry.valid = true;
+}
+
+// Same arithmetic as before: compliance_matrix -> invert6 -> to_rocksolver_order.
+bool tangent_for(const MaterialParameters& material,
+                 const std::array<JointWork, 3>& joints, Matrix6& tangent_pa) {
+    std::array<double, 24> key{};
+    int used = 0;
+    key[used++] = material.elastic_modulus_pa;
+    key[used++] = material.poisson_ratio;
+    for (const JointWork& joint : joints) {
+        if (joint.density <= kEps || joint.average_radius <= kEps) continue;
+        key[used++] = joint.density;
+        key[used++] = joint.average_radius;
+        key[used++] = joint.h;
+        key[used++] = joint.k;
+        key[used++] = joint.nx;
+        key[used++] = joint.ny;
+        key[used++] = joint.nz;
+    }
+    if (tangent_cache_lookup(key, used, tangent_pa)) return true;
+    Matrix6 compliance = compliance_matrix(material, joints);
+    if (!invert6(compliance)) return false;
+    tangent_pa = to_rocksolver_order(compliance);
+    tangent_cache_store(key, used, tangent_pa);
+    return true;
+}
+}  // namespace
+
 bool update_elastic_increment(const MaterialParameters& material,
                               const std::array<double, 6>& strain_increment,
                               std::array<double, 6>& stress_pa,
@@ -705,9 +767,7 @@ bool update_elastic_increment(const MaterialParameters& material,
     if (!(material.elastic_modulus_pa > 0.0) ||
         !(material.poisson_ratio > -1.0 && material.poisson_ratio < 0.5))
         return false;
-    Matrix6 compliance = compliance_matrix(material, {});
-    if (!invert6(compliance)) return false;
-    tangent_pa = to_rocksolver_order(compliance);
+    if (!tangent_for(material, std::array<JointWork, 3>{}, tangent_pa)) return false;
     for (int row = 0; row < 6; ++row)
         for (int column = 0; column < 6; ++column)
             stress_pa[row] += tangent_pa[row][column] * strain_increment[column];
@@ -729,9 +789,7 @@ bool update_smrm_increment(const MaterialParameters& material, double volume_m3,
     for (JointWork& joint : joints)
         update_joint_state(joint, stress_pa, rock,
                            material.flac3d7_smrm_contact);
-    Matrix6 compliance = compliance_matrix(material, joints);
-    if (!invert6(compliance)) return false;
-    tangent_pa = to_rocksolver_order(compliance);
+    if (!tangent_for(material, joints, tangent_pa)) return false;
     for (int row = 0; row < 6; ++row)
         for (int column = 0; column < 6; ++column)
             stress_pa[row] += tangent_pa[row][column] * strain_increment[column];
