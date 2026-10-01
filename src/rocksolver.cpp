@@ -861,9 +861,12 @@ struct SparsePredictorCache {
     bool symmetric{true};
     std::vector<std::size_t> diag;
     std::vector<double> ilu;
-    std::vector<std::size_t> row_ptr, col;
+    // 32-bit column indices halve the pattern memory (WASM is capped at 2 GB).
+    std::vector<std::size_t> row_ptr;
+    std::vector<std::uint32_t> col;
     std::vector<double> val;
-    std::vector<std::size_t> lrow, lcol;
+    std::vector<std::size_t> lrow;
+    std::vector<std::uint32_t> lcol;
     std::vector<double> lval;
 };
 
@@ -1269,13 +1272,13 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                         for (const int j : ring[dofs[r].first])
                             for (int c = 0; c < 3; ++c) {
                                 const long k = idx[3 * static_cast<std::size_t>(j) + static_cast<std::size_t>(c)];
-                                if (k >= 0) scache.col[at++] = static_cast<std::size_t>(k);
+                                if (k >= 0) scache.col[at++] = static_cast<std::uint32_t>(k);
                             }
                     }
                     const auto locate = [&](std::size_t r, std::size_t k) -> long {
                         const auto first = scache.col.begin() + static_cast<long>(scache.row_ptr[r]);
                         const auto last = scache.col.begin() + static_cast<long>(scache.row_ptr[r + 1]);
-                        const auto it = std::lower_bound(first, last, k);
+                        const auto it = std::lower_bound(first, last, static_cast<std::uint32_t>(k));
                         return (it != last && *it == k) ? static_cast<long>(it - scache.col.begin()) : -1L;
                     };
                     // Greedy column coloring: two nodes conflict if some row depends on both.
@@ -1363,8 +1366,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                         scache.ok = scache.symmetric || scache.raw_error < 1.0e-5;
                         // Nodal mixed discretization on mixed cell types is not variational:
                         // its tangent is unsymmetric, so use the raw operator with ILU(0)+BiCGStab.
-                        if (!scache.symmetric && scache.ok) scache.val = raw;
+                        if (!scache.symmetric && scache.ok) scache.val = std::move(raw);
                     }
+                    std::vector<double>().swap(raw);
                     if (scache.ok && !scache.symmetric) {
                         scache.diag.assign(n, static_cast<std::size_t>(-1));
                         for (std::size_t r = 0; r < n; ++r)
@@ -1393,7 +1397,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                     // IC(0) on the lower triangle (retry with a growing diagonal shift).
                     if (scache.ok && scache.symmetric) {
                         scache.lrow.assign(n + 1, 0);
-                        std::vector<std::size_t> lcol;
+                        std::vector<std::uint32_t> lcol;
                         std::vector<double> lval;
                         for (std::size_t r = 0; r < n; ++r) {
                             for (std::size_t at = scache.row_ptr[r]; at < scache.row_ptr[r + 1]; ++at)
@@ -1429,7 +1433,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                                     }
                                 }
                             }
-                            if (factored) { scache.lcol = lcol; scache.lval = std::move(l); }
+                            if (factored) { scache.lcol = std::move(lcol); scache.lval = std::move(l); }
                         }
                         scache.ok = factored;
                     }

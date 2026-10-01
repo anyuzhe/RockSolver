@@ -1567,7 +1567,9 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         const double next_time=std::min(config.duration_s,
             static_cast<double>(++step_index)*config.time_step_s);
         const double dt=next_time-time;
-        const RockModel step_start=model;
+        // `model` is replaced only when a step is accepted (and step_start is not
+        // used after that), so a reference avoids holding a second full model copy.
+        const RockModel& step_start=model;
         const auto step_storage=storage_at(step_start);
         const double largest_modulus=*std::max_element(step_storage.zone_modulus_pa.begin(),
             step_storage.zone_modulus_pa.end());
@@ -1607,13 +1609,16 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 if(!fluid_only.converged)
                     throw std::runtime_error("bidirectional flow-only predictor did not converge");
             }
-            RockModel flow_model=step_start;
-            flow_model.config.seepage.duration_s=dt;
-            flow_model.config.seepage.time_step_s=dt;
-            const auto fluid=solve_transient_saturated_impl(
-                flow_model,&step_start.hydraulic.head_m,&strain_guess,time,
-                config.evolving_porosity_storage?&storage_guess.zone_modulus_pa:nullptr,
-                config.evolving_porosity_storage?&step_storage.zone_modulus_pa:nullptr);
+            // The flow model copy lives only for the fluid solve (lower peak memory).
+            const auto fluid=[&]{
+                RockModel flow_model=step_start;
+                flow_model.config.seepage.duration_s=dt;
+                flow_model.config.seepage.time_step_s=dt;
+                return solve_transient_saturated_impl(
+                    flow_model,&step_start.hydraulic.head_m,&strain_guess,time,
+                    config.evolving_porosity_storage?&storage_guess.zone_modulus_pa:nullptr,
+                    config.evolving_porosity_storage?&step_storage.zone_modulus_pa:nullptr);
+            }();
             if(!fluid.converged)
                 throw std::runtime_error("bidirectional fluid step did not converge");
             RockModel mechanical_model=step_start;
