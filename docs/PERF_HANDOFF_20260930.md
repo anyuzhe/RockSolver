@@ -105,3 +105,6 @@
 - 根因是每步同时存活 5 份完整 `RockModel` 拷贝(每个 C3D8 约 10 个 Zone ×1.1 KB),不是稀疏预测器。改:`step_start` 用引用、流动模型拷贝限定在流体求解内、预测器列索引 32 位并释放临时。数值不变(64 单元两步 JSON 逐字节相同、scale 探针 CSV 逐字节相同、Stage 5 断言测试通过)。
 - 新 WASM 构建(仅 `build/wasm-release/`,**未安装到 smrm-vue/public/rocksolver**):16000 单元峰值 1.11 GB(原 1.54),27648 单元 Node/浏览器均通过(258/252 s),35152 单元 `bad_alloc`。上限约 3 万 C3D8。明细 `STAGE5_SCALE_LADDER_20260930.md` §7。
 - 仍可再降:预测器 `zones0` 全拷贝、`SMRMDiagnostics`(496 B/zone)。
+
+## 18. 混合网格复验(2026-10-01)
+- `STAGE5_MIXED_REVERIFY_20261001.md`:MIX9T(16 节点 C3D8+C3D6+C3D4,弹性固定储水)当前构建与 FLAC 前两步:孔压差 0.20%、位移差 0.08 μm,与此前报告一致;强制稀疏 ILU+BiCGStab 路径结果逐位相同;去偏置偏离 FLAC 5%。仍只有 16 节点,SMRM/动态/大混合网格开放项不变。
