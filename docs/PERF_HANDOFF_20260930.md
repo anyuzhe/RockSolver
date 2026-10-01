@@ -77,3 +77,11 @@
 - **`biot_offset_free`(去偏置)的两面性**:时间历程(Terzaghi/Mandel)上去偏置与 dt 无关、向解析解收敛、优于 FLAC;但在 32/64 单元**首步**上现行(FLAC 式)公式与 FLAC 吻合到 1e-3,去偏置反而偏离 5–10%。所以两个开关回答不同的问题,默认值由用户定。
 - 预测器规模/混合网格见 `STAGE5_SCALE_LADDER_20260930.md`;Terzaghi 三档与 Mandel 见各自报告。
 - **未提交**:本会话所有 RockSolver 改动(`src/rocksolver.cpp`、`src/seepage.cpp`、`include/rocksolver/rocksolver.hpp`、`wasm/rocksolver_wasm.cpp`、`docs/`)都在工作区,分支 `perf/mechanical-loop-20260930`。WASM 没有重编。
+
+## 12. 2026-10-01:默认值与发布状态(提交 15246f0 起)
+- 用户确认按建议推进后:`coupling_relaxation_retries` 默认 **2**;隐式预测器改为配置项 `SteadySeepageConfig::implicit_predictor`,默认 **true**(WASM 键 `seepageImplicitPredictor`,环境变量 `ROCK_DISABLE_IMPLICIT_PREDICTOR` 可强制关,`ROCK_IMPLICIT_PREDICTOR` 可强制开);`biot_offset_free` 仍默认 false(现行 FLAC 式公式对 32/64 单元首步与 FLAC 吻合,去偏置对时间历程更准,二者各有用途)。
+- 回归:`rocksolver_stage5_smrm_biot_tests`(断言有效)通过;全库断言记录版失败清单与基线相同(Terzaghi 缩短时长精度断言、降雨饱和度断言);不设环境变量时 64 单元首步约 93 s 被接受。
+- 前端(smrm-vue,**未提交**):`src/utils/rocksolver/seepageConfig.js` 增加 `couplingRelaxationRetries`/`biotOffsetFree`/`implicitPredictor`(默认、校验、配置行),`waterActionLevel.js` 切级别时重置去偏置,数值计算页高级耦合区加 3 个控件,`test/seepageConfig.test.mjs` 增加用例(8/8 通过)。
+- **WASM 已重编**(`build/wasm-release/`,emsdk 在 `~/tools/emsdk`:`source ~/tools/emsdk/emsdk_env.sh && cmake --build build/wasm-release --target rocksolver_wasm`),对该构建跑了既有 30 个 WASM 测试和 Stage 5 快速验收,全部通过。**但没有安装到 `smrm-vue/public/rocksolver/`:安装被权限检查拦截(发布资源),需要用户自己授权或手动拷贝 `rocksolver_wasm.js/.wasm`,并更新 `BUILD_INFO.json` 的 sha256/features/status 与 `src/workers/rocksolver.worker.js` 里 WASM 链接的 `?v=` 缓存标记;`kVersion` 故意不改(检查点头部含版本号,改了会让旧水位阶段记录无法恢复)。**
+- WASM 内存上限在 CMake 里是 2 GB;10 240 单元耦合算例原生峰值 1.25 GB,浏览器内是否放得下未测。
+
