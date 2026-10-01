@@ -318,6 +318,9 @@ rocksolver::ModelConfig model_config(const std::string& text) {
     config.seepage.initial_porosity=number(web,"seepageInitialPorosity",0.30);
     config.seepage.coupling_max_iterations=integer(web,"seepageCouplingMaxIterations",200);
     config.seepage.coupling_relative_tolerance=number(web,"seepageCouplingRelativeTolerance",1e-7);
+    config.seepage.biot_offset_free=integer(web,"seepageBiotOffsetFree",0)!=0;
+    config.seepage.coupling_relaxation_retries=integer(web,"seepageCouplingRelaxationRetries",2);
+    config.seepage.implicit_predictor=integer(web,"seepageImplicitPredictor",1)!=0;
     config.seepage.unsaturated=integer(web,"seepageUnsaturated",0)!=0;
     config.seepage.flac_no_capillarity=integer(web,"seepageFlacNoCapillarity",0)!=0;
     config.seepage.initial_saturation=number(web,"seepageInitialSaturation",1.0);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -1398,6 +1399,17 @@ HydraulicState solve_transient_seepage(RockModel& model) {
     return solve_transient_saturated_impl(model,nullptr,nullptr,0.0);
 }
 
+namespace {
+// Mechanical re-equilibration inside the transient Biot/one-way loops may start
+// from an implicit predictor (ROCK_IMPLICIT_PREDICTOR opts in while validating).
+SolverSettings mechanical_solver_settings(const ModelConfig& config){
+    SolverSettings solver=config.solver;
+    solver.implicit_predictor=config.seepage.implicit_predictor||std::getenv("ROCK_IMPLICIT_PREDICTOR")!=nullptr;
+    if(std::getenv("ROCK_DISABLE_IMPLICIT_PREDICTOR"))solver.implicit_predictor=false;
+    return solver;
+}
+}  // namespace
+
 RockResult solve_coupled_saturated_seepage_mechanics(
     RockModel& model,const ProgressCallback& progress) {
     const auto config=model.config.seepage;
@@ -1441,6 +1453,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
     initial.zone_darcy_velocity_m_s.assign(model.zones.size(),Vec3{});
     model.hydraulic=initial;
     model.stages={{"Coupled initial equilibrium",StageType::Initial}};
+    model.config.solver=mechanical_solver_settings(model.config);
     auto previous_result=solve(model,progress);
     if(!previous_result.converged)
         throw std::runtime_error("bidirectional initial mechanical equilibrium did not converge");
@@ -1556,13 +1569,11 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         const double dt=next_time-time;
         const RockModel step_start=model;
         const auto step_storage=storage_at(step_start);
-        auto storage_guess=step_storage;
         const double largest_modulus=*std::max_element(step_storage.zone_modulus_pa.begin(),
             step_storage.zone_modulus_pa.end());
         const double stiffness_ratio=config.biot_coefficient*config.biot_coefficient*
             largest_modulus/confined_modulus;
-        const double relaxation=1.0/(1.0+stiffness_ratio);
-        std::vector<double> strain_guess(model.zones.size(),0.0);
+        const double base_relaxation=1.0/(1.0+stiffness_ratio);
         const std::vector<double> zero_strain(model.zones.size(),0.0);
         const auto flow_predictor=[&](const StorageState& storage){
             RockModel flow_only_model=step_start;
@@ -1573,12 +1584,23 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 config.evolving_porosity_storage?&storage.zone_modulus_pa:nullptr,
                 config.evolving_porosity_storage?&step_storage.zone_modulus_pa:nullptr);
         };
-        auto fluid_only=flow_predictor(storage_guess);
-        if(!fluid_only.converged)
-            throw std::runtime_error("bidirectional flow-only predictor did not converge");
         bool accepted=false;
         double last_difference=0.0,last_magnitude=0.0,last_mass_error=0.0;
         double last_mass_residual=0.0,last_mass_scale=0.0,last_fluid_mass_error=0.0;
+        // Default: one attempt with the FLAC-style fixed-point relaxation. When
+        // coupling_relaxation_retries>0, a step whose fixed point fails (inverted
+        // cell, porosity out of range, non-convergence) is retried from the same
+        // step start with a smaller relaxation factor. Relaxation changes only the
+        // iteration path, not the fixed point; every acceptance test is unchanged.
+        const int attempts=std::max(0,config.coupling_relaxation_retries)+1;
+        for(int attempt=0;attempt<attempts&&!accepted;++attempt){
+        const double relaxation=base_relaxation*(attempt==0?1.0:std::pow(0.1,attempt));
+        std::vector<double> strain_guess(model.zones.size(),0.0);
+        auto storage_guess=step_storage;
+        auto fluid_only=flow_predictor(storage_guess);
+        try{
+        if(!fluid_only.converged)
+            throw std::runtime_error("bidirectional flow-only predictor did not converge");
         for(int iteration=0;iteration<config.coupling_max_iterations;++iteration){
             if(iteration>0&&config.evolving_porosity_storage){
                 fluid_only=flow_predictor(storage_guess);
@@ -1616,9 +1638,10 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 }
                 cell_strain/=cell_volume;
                 cell_modulus/=cell_volume;
-                const double offset=config.biot_coefficient*mechanical_pressure+
+                double offset=config.biot_coefficient*mechanical_pressure+
                     config.biot_coefficient*config.biot_coefficient*
                         cell_modulus*cell_strain;
+                if(config.biot_offset_free)offset=0.0;
                 for(const auto zi:subzones)
                     for(int axis=0;axis<3;++axis)
                         mechanical_model.zones[zi].stress_pa[axis]+=offset;
@@ -1634,7 +1657,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             auto result=previous_result;
             if(unchanged)mechanical_model.hydraulic=fluid;
             else result=continue_hydraulic_stage(
-                mechanical_model,previous_result,fluid,model.config.solver,progress);
+                mechanical_model,previous_result,fluid,mechanical_solver_settings(model.config),progress);
             if(!result.converged)
                 throw std::runtime_error("bidirectional mechanical step did not converge");
             double difference=0.0,magnitude=0.0;
@@ -1742,6 +1765,10 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 strain_guess[zi]+=relaxation*(new_strain[zi]-strain_guess[zi]);
             if(config.evolving_porosity_storage)storage_guess=updated_storage;
         }
+        }catch(const std::runtime_error&){
+            if(attempt+1>=attempts)throw;
+        }
+        }
         if(!accepted){
             std::ostringstream message;
             message<<std::setprecision(12)<<"bidirectional Biot iteration did not converge within couplingMaxIterations at t="
@@ -1835,6 +1862,7 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
     auto history=hydraulic.history;
     if(!model.config.seepage.mechanics_each_step){
         model.hydraulic=hydraulic;
+        model.config.solver=mechanical_solver_settings(model.config);
         auto result=solve(model,progress);
         capture_mechanics(history.back());
         model.hydraulic.history=std::move(history);
@@ -1843,11 +1871,12 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
     }
 
     model.hydraulic=state_from_snapshot(history.front());
+    model.config.solver=mechanical_solver_settings(model.config);
     auto result=solve(model,progress);
     capture_mechanics(history.front());
     for(std::size_t i=1;i<history.size();++i){
         const auto next=state_from_snapshot(history[i]);
-        result=continue_hydraulic_stage(model,result,next,model.config.solver,progress);
+        result=continue_hydraulic_stage(model,result,next,mechanical_solver_settings(model.config),progress);
         capture_mechanics(history[i]);
     }
     model.hydraulic.history=std::move(history);

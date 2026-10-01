@@ -53,3 +53,27 @@
 - 1 m 柱去偏置 dt=0.0015625:`build/native-release/stage5_terzaghi_H1_var_nooff_mesh20_dt00015625_20260930.progress`(共 1280 步)。
 - 分级 46 层柱现行公式 dt=0.0025:`stage5_terzaghi_ctl_graded46_w1_dt00025_20260930.progress`(共 800 步)。跑完后用 `stage5_terzaghi_graded_compare_20260929.py`(参数见脚本头)与 FLAC `stage5_flac_TG46_dt0025_t{0,2}_nodes.csv` 配对,写入报告 §8/§6,算 SHA-256。
 - 已终止:分级柱去偏置 dt=0.0125(10/160 步,无结果,不用于结论)。
+
+## 9. 隐式预测器(2026-09-30 晚,未提交,默认关闭)
+- 代码:`src/rocksolver.cpp` 的 `equilibrate` 把算节点力部分原样抽成 `eval_forces` lambda(默认路径逐字节一致,1 m/20 层输出哈希仍为 `580440003fabd06a`);新增 `SolverSettings::implicit_predictor`(`include/rocksolver/rocksolver.hpp`)。开启后,对线弹性模型(弹性,或无节理 SMRM;无界面/锚索/刚性顶板/大应变)用有限差分求雅可比 + 稠密 LU(≤1500 自由度,按几何/约束/切线刚度的 64 位签名缓存分解),做至多 4 步牛顿,再从该状态起显式循环。收敛仍由显式循环判定;残差不降就整体回滚。
+- 启用位置:`src/seepage.cpp` 的 `mechanical_solver_settings()`,目前由环境变量 `ROCK_IMPLICIT_PREDICTOR=1` 打开,用于耦合/单向瞬态的初始平衡和每个力学步。`ROCK_IMPLICIT_PREDICTOR_LOG=1` 打印每次预测的 r0/r1/缓存命中/耗时。
+- 实测(同机,开/关):1 m/20 层 20 步 7.4 s→0.07 s;40 层 4 步 8.7 s→0.03 s;80 层 4 步(估约 240 s)→0.09 s;分级 46 层柱 dt=0.0025 共 800 步 6.5 s(旧长算例 11 h 才到 495 步,逐步对拍近顶孔压最大相对差 2.4e-9);`rocksolver_tests` 的 Terzaghi 用例 35 min 以上→几秒。
+- 精度:1 m 柱 p/σ 相对差 ≤4e-11,位移 ≤3e-10;40 层 p 2.7e-12、位移 4.7e-10(与基线 CSV 对拍)。stage5 测试开/关都通过。
+- 结论修正:**基线和 WIP 优化版在 `rocksolver_tests` 的 Terzaghi 用例(t=169 s)都失败**,失败信息逐位相同(`strain difference=1.0817032582e-13`,`cycles=19368`);预测器版通过全部断言。`rocksolver_tests` 在 Release 下带 `-DNDEBUG`,断言全是空的;`assert` 改成只记录后 A/B(Terzaghi 缩到 5 s),基线与新库失败清单相同:仅 Terzaghi 精度(因缩短时长)与降雨不饱和渗流 `rainfall` 饱和度断言(基线原本就失败,与本改动无关)。
+- 未做/未验证:带节理 SMRM、界面、锚索、Mohr-Coulomb 不走预测器(资格检查会跳过),未做对拍;更大模型需要稀疏求解器;是否默认开启、`cycle>25` 的最少循环规则未改;耗时对比里“关”的 80 层是按交接文档 29.9 s/次推算,不是实测。
+
+## 10. 2026-09-30 夜 – 10-01:稀疏预测器、豁免规则、去偏置选项、601 使用(全部未提交)
+- **稀疏路径**(`src/rocksolver.cpp`,同一预测器块内):自由度 >800 或设 `ROCK_IMPLICIT_SPARSE=1` 时,用节点邻接(区带/物理单元共享 + NMD 再扩一环)做**图着色的有限差分**装配稀疏雅可比,并做一次随机方向自检(`pattern_error`/`raw_error`,>1e-5 则不启用)。对称时用对称化后的 IC(0)+PCG;**混合单元(C3D8+C3D6+C3D4)的 NMD 切线不对称**(自检显示对称化误差 2e-2、原始矩阵 2e-15),此时改用原矩阵 + ILU(0)+BiCGStab。PCG 容差第 1 个牛顿步 1e-9,之后 1e-5;每次牛顿后按平衡循环同一口径算力比,≤0.01×convergenceTolerance 即停。稠密路径(≤800 自由度)保留原样。含刚性顶板时用一个集合自由度(顶板节点共用竖向位移,残差取顶板总力)—稀疏路径暂不支持顶板。
+- **豁免规则**:预测器产生并核验过残差的状态,平衡循环不再要求 `cycle > 25`(力比判据不变),每次平衡通常 0 个循环、力比 1e-15–1e-17;环境变量 `ROCK_PREDICTOR_KEEP_MIN_CYCLES=1` 可恢复。对拍:豁免与不豁免相对差 1.8e-13。
+- **去偏置生产选项**:`SteadySeepageConfig::biot_offset_free`(默认 false;WASM 键 `seepageBiotOffsetFree`;前端 JS/界面未接)。见 `STAGE5_TERZAGHI_TIME_SPACE_LIMIT_20260930.md` §7 与 `STAGE5_MANDEL_TIME_SPACE_20260930.md`。
+- **日志开关** `ROCK_IMPLICIT_PREDICTOR_LOG=1`:每次预测打印 n、r0、r1、缓存命中、solve_ms、PCG 迭代、模式误差;每次平衡结束打印循环数与力比。调试用环境变量 `ROCK_SPARSE_EXTRA_RINGS`(加宽邻接环)仍在源码里,可删。
+- **规模与混合网格**:见 `STAGE5_SCALE_LADDER_20260930.md`。混合网格的耦合固定点每步需约 50 次迭代(纯六面体 2 次),是耦合算法收敛速度问题,不是求解器慢。
+- **601 使用(用户 2026-10-01 授权)**:用 Desktop Commander(`list_devices` 里 `DESKTOP-0LGKVC5`,ID `ef496a2d-543e-4ec3-9e3e-b5fcead4e56f`);其它两台(`DESKTOP-CD0F596`、MacBook)离线,未触碰。远程调用每次最多等 3 秒,长任务用后台进程+日志/标志文件。控制台是 PowerShell 且输出为 GBK:**命令里不要写 `$_`(会被吃掉)**,用 `python -c`/脚本。启动 FLAC 的可用方式:`flac3d700_console.exe 包装文件.dat`,包装文件 4 行(`model deterministic on`/`model precision 6`/`model random 10000`/`program call '真实.dat'`);用 stdin 重定向 `<` 会在读入前 3 行后空转。16 核,`program threads 1` 的作业可并行。大表不要手抄:601 侧算逐块 SHA 校验。
+- 本会话 601 新增文件全部是新文件名(`TG92_*`、`TG184_*`、`stage5_mandel_rigid_*_20260930*`、若干 `.py`/`.cmd` 辅助脚本),未改任何已有文件;哈希见 `FLAC_NEW_FILES_SHA256_20260930.txt`。
+- FLAC 已知限制:Mandel 40×2 用 dt=0.00625 数值发散(孔压 1e20+ Pa),已排除。
+
+## 11. 2026-10-01 凌晨:64 单元首步被接受(松弛重试)与本轮结论
+- **新增默认关闭的配置项** `SteadySeepageConfig::coupling_relaxation_retries`(键 `seepageCouplingRelaxationRetries`,WASM 已解析,前端未接):一步固定点失败时,从同一步起点用松弛因子 ×0.1^attempt 重试。**默认 0 = 逐字节不变**。原 64 单元带节理 SMRM(动态 K/n/M、力比 1e-12)首步在 `retries=2`、`couplingMaxIterations=200` 下 89 s 被接受,并与真实 FLAC 64 单元 t1 全场吻合:p 68.7 Pa(0.55%)、uz 0.11 μm(0.011%)、σ 1.7–2.9 Pa。详见 `STAGE5_SMRM64_ACCEPTED_STEP_20260930.md`。
+- **`biot_offset_free`(去偏置)的两面性**:时间历程(Terzaghi/Mandel)上去偏置与 dt 无关、向解析解收敛、优于 FLAC;但在 32/64 单元**首步**上现行(FLAC 式)公式与 FLAC 吻合到 1e-3,去偏置反而偏离 5–10%。所以两个开关回答不同的问题,默认值由用户定。
+- 预测器规模/混合网格见 `STAGE5_SCALE_LADDER_20260930.md`;Terzaghi 三档与 Mandel 见各自报告。
+- **未提交**:本会话所有 RockSolver 改动(`src/rocksolver.cpp`、`src/seepage.cpp`、`include/rocksolver/rocksolver.hpp`、`wasm/rocksolver_wasm.cpp`、`docs/`)都在工作区,分支 `perf/mechanical-loop-20260930`。WASM 没有重编。

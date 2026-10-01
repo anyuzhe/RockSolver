@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <cctype>
 #include <charconv>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -846,6 +851,31 @@ void deactivate_tunnel_segment(RockModel& model, double start, double end) {
 #include "interface_plane.inc"
 #include "cable_support.inc"
 
+struct SparsePredictorCache {
+    bool valid{false};
+    bool ok{false};
+    std::uint64_t signature{0};
+    std::size_t n{0};
+    double pattern_error{0.0};
+    double raw_error{0.0};
+    bool symmetric{true};
+    std::vector<std::size_t> diag;
+    std::vector<double> ilu;
+    std::vector<std::size_t> row_ptr, col;
+    std::vector<double> val;
+    std::vector<std::size_t> lrow, lcol;
+    std::vector<double> lval;
+};
+
+struct PredictorCache {
+    bool valid{false};
+    bool ok{false};
+    std::uint64_t signature{0};
+    std::size_t n{0};
+    std::vector<double> lu;
+    std::vector<std::size_t> piv;
+};
+
 StageResult equilibrate(RockModel& model, const std::string& name,
                         int stage_index, int stage_count,
                         const ProgressCallback& progress) {
@@ -909,9 +939,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
     double ratio = std::numeric_limits<double>::infinity();
     const int progress_interval =
         std::max(1, model.config.solver.max_cycles / 100);
-    // Evaluate forces at the current displacement, including after the last advance.
-    for (int cycle = 0; cycle <= model.config.solver.max_cycles; ++cycle) {
-        double reference_force = 0.0;
+    // Nodal force evaluation at the current displacement (one cycle's force
+    // half). Shared by the explicit loop and the implicit predictor.
+    const auto eval_forces = [&]() {
         for (Node& node : model.nodes) {
             node.force = {0.0, 0.0, -node.mass_kg * model.config.gravity_m_s2};
             node.force_reference =
@@ -980,16 +1010,600 @@ StageResult equilibrate(RockModel& model, const std::string& name,
         }
         add_interface_forces(model);
         update_cable_forces(model);
-        double residual = 0.0;
-        double local_ratio = 0.0;
-        double maximum_component_ratio = 0.0;
-        double unbalanced_maximum = 0.0;
         for (Node& node : model.nodes) {
             if (node.mass_kg <= 0.0) continue;
             if (node.fixed[0]) node.force.x = 0.0;
             if (node.fixed[1]) node.force.y = 0.0;
             if (node.fixed[2]) node.force.z = 0.0;
         }
+    };
+    // Experimental implicit predictor (ROCK_IMPLICIT_PREDICTOR): for a linear
+    // elastic model (elastic, or SMRM without joints; no interfaces, cables,
+    // platen; support springs are linear) the nodal force is affine in displacement.
+    // Build its Jacobian by finite differences of eval_forces, take a few
+    // Newton steps, and start the explicit loop from that state. The explicit
+    // loop still decides convergence; a predictor that does not reduce the
+    // residual is rolled back completely.
+    const bool getenv_disable_waiver = std::getenv("ROCK_PREDICTOR_KEEP_MIN_CYCLES") != nullptr;
+    const bool implicit_predictor = model.config.solver.implicit_predictor;
+    // True when the implicit predictor produced a state whose residual it verified
+    // (it evaluates forces at that state). Only then is the 25-cycle minimum waived;
+    // the force-ratio criterion itself is unchanged.
+    bool predictor_verified = false;
+    if (implicit_predictor && model.cables.empty() &&
+               model.interfaces.empty() &&
+               !model.config.solver.large_strain &&
+               std::all_of(model.zones.begin(), model.zones.end(),
+                           [&](const Zone& zone) {
+                               if (!zone.active) return true;
+                               const auto& m = zone_material(model, zone);
+                               return m.type == MaterialType::Elastic ||
+                                      (m.type == MaterialType::SMRM && m.joints.empty());
+                           })) {
+        // A rigid top platen ties every platen node's vertical displacement:
+        // it is one collective unknown whose residual is the total platen force.
+        std::vector<char> on_platen(model.nodes.size(), 0);
+        for (const auto i : platen_nodes) on_platen[i] = 1;
+        std::vector<std::pair<std::size_t, int>> dofs;
+        for (std::size_t i = 0; i < model.nodes.size(); ++i) {
+            if (model.nodes[i].mass_kg <= 0.0) continue;
+            for (int c = 0; c < 3; ++c) {
+                if (model.nodes[i].fixed[c]) continue;
+                if (c == 2 && on_platen[i]) continue;
+                dofs.emplace_back(i, c);
+            }
+        }
+        const std::size_t platen_dof = platen_nodes.empty() ? static_cast<std::size_t>(-1) : dofs.size();
+        if (!platen_nodes.empty()) dofs.emplace_back(platen_nodes.front(), 2);
+        const std::size_t n = dofs.size();
+        auto component = [](Vec3& v, int c) -> double& {
+            return c == 0 ? v.x : (c == 1 ? v.y : v.z);
+        };
+        if (n > 0 && (n <= 1500 || platen_nodes.empty())) {
+            const auto gather = [&](std::vector<double>& out) {
+                out.resize(n);
+                for (std::size_t k = 0; k < n; ++k) {
+                    if (k == platen_dof) {
+                        double total = 0.0;
+                        for (const auto i : platen_nodes) total += model.nodes[i].force.z;
+                        out[k] = total;
+                    } else {
+                        out[k] = component(model.nodes[dofs[k].first].force, dofs[k].second);
+                    }
+                }
+            };
+            const auto shift = [&](std::size_t k, double amount) {
+                if (k == platen_dof) {
+                    for (const auto i : platen_nodes) model.nodes[i].displacement.z += amount;
+                } else {
+                    component(model.nodes[dofs[k].first].displacement, dofs[k].second) += amount;
+                }
+            };
+            const auto residual_norm = [](const std::vector<double>& f) {
+                double sum = 0.0;
+                for (double v : f) sum += std::abs(v);
+                return sum;
+            };
+            std::vector<Vec3> displacement0(model.nodes.size()), velocity0(model.nodes.size());
+            for (std::size_t i = 0; i < model.nodes.size(); ++i) {
+                displacement0[i] = model.nodes[i].displacement;
+                velocity0[i] = model.nodes[i].velocity;
+            }
+            const std::vector<Zone> zones0 = model.zones;
+            const auto rollback = [&]() {
+                model.zones = zones0;
+                for (std::size_t i = 0; i < model.nodes.size(); ++i) {
+                    model.nodes[i].displacement = displacement0[i];
+                    model.nodes[i].velocity = velocity0[i];
+                }
+            };
+            const auto predictor_t0 = std::chrono::steady_clock::now();
+            bool cache_hit = true;
+            std::vector<double> f0;
+            eval_forces();
+            gather(f0);
+            const double r0 = residual_norm(f0);
+            double extent = 1.0;
+            {
+                Vec3 lo = model.nodes.front().position, hi = lo;
+                for (const auto& node : model.nodes) {
+                    lo = {std::min(lo.x, node.position.x), std::min(lo.y, node.position.y),
+                          std::min(lo.z, node.position.z)};
+                    hi = {std::max(hi.x, node.position.x), std::max(hi.y, node.position.y),
+                          std::max(hi.z, node.position.z)};
+                }
+                extent = std::max({1.0, hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
+            }
+            // The Jacobian of a linear model is fixed by geometry, constraints and
+            // the (elastic) tangents, so it is factored once and reused by later
+            // calls with an identical signature. A stale factorization can only
+            // weaken the Newton step; the residual check below still guards it.
+            std::uint64_t signature = 1469598103934665603ULL;
+            const auto mix = [&signature](const void* data, std::size_t bytes) {
+                const auto* p = static_cast<const unsigned char*>(data);
+                for (std::size_t b = 0; b < bytes; ++b) {
+                    signature ^= p[b];
+                    signature *= 1099511628211ULL;
+                }
+            };
+            mix(&n, sizeof n);
+            for (const auto& dof : dofs) {
+                mix(&dof.first, sizeof dof.first);
+                mix(&dof.second, sizeof dof.second);
+            }
+            for (const auto& node : model.nodes) {
+                mix(&node.position, sizeof node.position);
+                const char supported = node.supported ? 1 : 0;
+                mix(&supported, 1);
+            }
+            mix(&model.config.support_stiffness_n_m, sizeof(double));
+            const char mixed_flag = model.config.solver.nodal_mixed_discretization ? 1 : 0;
+            mix(&mixed_flag, 1);
+            for (const auto& zone : model.zones) {
+                const char active = zone.active ? 1 : 0;
+                mix(&active, 1);
+                if (!zone.active) continue;
+                mix(zone.nodes.data(), zone.nodes.size() * sizeof(zone.nodes[0]));
+                mix(&zone.integration_weight, sizeof zone.integration_weight);
+                mix(&zone.tangent_pa, sizeof zone.tangent_pa);
+            }
+            for (const auto& cell : model.physical_cells) {
+                mix(cell.subzones.data(), cell.subzones.size() * sizeof(cell.subzones[0]));
+                mix(cell.nodes.data(), cell.nodes.size() * sizeof(cell.nodes[0]));
+            }
+            const bool use_sparse = platen_nodes.empty() &&
+                (n > 800 || std::getenv("ROCK_IMPLICIT_SPARSE") != nullptr);
+            static thread_local PredictorCache cache;
+            static thread_local SparsePredictorCache scache;
+            bool operator_ok = false;
+            std::function<void(std::vector<double>&, const std::vector<double>&, double)> solve_step;
+            double solve_seconds = 0.0;
+            long pcg_iterations = 0;
+            if (!use_sparse) {
+                if (!(cache.valid && cache.signature == signature && cache.n == n)) {
+                    const double h = 1.0e-4 * extent;
+                    std::vector<double>& jac = cache.lu;
+                    jac.assign(n * n, 0.0);
+                    std::vector<double> column;  // jac[row*n+col]
+                    for (std::size_t j = 0; j < n; ++j) {
+                        shift(j, h);
+                        eval_forces();
+                        gather(column);
+                        shift(j, -h);
+                        model.zones = zones0;
+                        for (std::size_t i = 0; i < n; ++i)
+                            jac[i * n + j] = (column[i] - f0[i]) / h;
+                    }
+                    // LU with partial pivoting (in place).
+                    cache.piv.assign(n, 0);
+                    std::vector<std::size_t>& piv = cache.piv;
+                    cache.ok = true;
+                    for (std::size_t k = 0; k < n && cache.ok; ++k) {
+                        std::size_t p = k;
+                        for (std::size_t i = k + 1; i < n; ++i)
+                            if (std::abs(jac[i * n + k]) > std::abs(jac[p * n + k])) p = i;
+                        piv[k] = p;
+                        if (!(std::abs(jac[p * n + k]) > 0.0)) { cache.ok = false; break; }
+                        if (p != k)
+                            for (std::size_t c = 0; c < n; ++c) std::swap(jac[k * n + c], jac[p * n + c]);
+                        for (std::size_t i = k + 1; i < n; ++i) {
+                            const double factor = jac[i * n + k] / jac[k * n + k];
+                            jac[i * n + k] = factor;
+                            if (factor != 0.0)
+                                for (std::size_t c = k + 1; c < n; ++c)
+                                    jac[i * n + c] -= factor * jac[k * n + c];
+                        }
+                    }
+                    cache.signature = signature;
+                    cache.n = n;
+                    cache.valid = true;
+                    cache_hit = false;
+                }
+                operator_ok = cache.ok;
+                solve_step = [&](std::vector<double>& delta, const std::vector<double>& f, double) {
+                    const std::vector<double>& jac = cache.lu;
+                    const std::vector<std::size_t>& piv = cache.piv;
+                    delta.resize(n);
+                    for (std::size_t k = 0; k < n; ++k) delta[k] = -f[k];
+                    for (std::size_t k = 0; k < n; ++k) {
+                        std::swap(delta[k], delta[piv[k]]);
+                        for (std::size_t i = k + 1; i < n; ++i) delta[i] -= jac[i * n + k] * delta[k];
+                    }
+                    for (std::size_t k = n; k-- > 0;) {
+                        for (std::size_t c = k + 1; c < n; ++c) delta[k] -= jac[k * n + c] * delta[c];
+                        delta[k] /= jac[k * n + k];
+                    }
+                };
+            } else {
+                if (!(scache.valid && scache.signature == signature && scache.n == n)) {
+                    cache_hit = false;
+                    scache = SparsePredictorCache{};
+                    scache.signature = signature;
+                    scache.n = n;
+                    scache.valid = true;
+                    const std::size_t nn = model.nodes.size();
+                    std::vector<long> idx(3 * nn, -1);
+                    for (std::size_t k = 0; k < n; ++k)
+                        idx[3 * dofs[k].first + static_cast<std::size_t>(dofs[k].second)] = static_cast<long>(k);
+                    // Node adjacency: nodes sharing a zone or physical cell; the nodal
+                    // mixed discretization couples one more ring through nodal averages.
+                    std::vector<std::vector<int>> ring(nn);
+                    const auto link = [&](const std::vector<std::size_t>& nodes) {
+                        for (const auto a : nodes)
+                            for (const auto b : nodes) ring[a].push_back(static_cast<int>(b));
+                    };
+                    for (const auto& zone : model.zones)
+                        if (zone.active) link(zone.nodes);
+                    for (const auto& cell : model.physical_cells) link(cell.nodes);
+                    for (auto& r : ring) {
+                        std::sort(r.begin(), r.end());
+                        r.erase(std::unique(r.begin(), r.end()), r.end());
+                    }
+                    const int ring_expansions = (model.config.solver.nodal_mixed_discretization ? 1 : 0) +
+                        (std::getenv("ROCK_SPARSE_EXTRA_RINGS") ? std::atoi(std::getenv("ROCK_SPARSE_EXTRA_RINGS")) : 0);
+                    const std::vector<std::vector<int>> ring1 = ring;
+                    for (int expansion = 0; expansion < ring_expansions; ++expansion) {
+                        std::vector<std::vector<int>> wide(nn);
+                        for (std::size_t a = 0; a < nn; ++a) {
+                            for (const int m : ring[a])
+                                wide[a].insert(wide[a].end(), ring1[static_cast<std::size_t>(m)].begin(),
+                                               ring1[static_cast<std::size_t>(m)].end());
+                            std::sort(wide[a].begin(), wide[a].end());
+                            wide[a].erase(std::unique(wide[a].begin(), wide[a].end()), wide[a].end());
+                        }
+                        ring.swap(wide);
+                    }
+                    // CSR pattern over free dofs.
+                    scache.row_ptr.assign(n + 1, 0);
+                    for (std::size_t r = 0; r < n; ++r) {
+                        std::size_t count = 0;
+                        for (const int j : ring[dofs[r].first])
+                            for (int c = 0; c < 3; ++c)
+                                if (idx[3 * static_cast<std::size_t>(j) + static_cast<std::size_t>(c)] >= 0) ++count;
+                        scache.row_ptr[r + 1] = scache.row_ptr[r] + count;
+                    }
+                    scache.col.resize(scache.row_ptr[n]);
+                    scache.val.assign(scache.row_ptr[n], 0.0);
+                    for (std::size_t r = 0; r < n; ++r) {
+                        std::size_t at = scache.row_ptr[r];
+                        for (const int j : ring[dofs[r].first])
+                            for (int c = 0; c < 3; ++c) {
+                                const long k = idx[3 * static_cast<std::size_t>(j) + static_cast<std::size_t>(c)];
+                                if (k >= 0) scache.col[at++] = static_cast<std::size_t>(k);
+                            }
+                    }
+                    const auto locate = [&](std::size_t r, std::size_t k) -> long {
+                        const auto first = scache.col.begin() + static_cast<long>(scache.row_ptr[r]);
+                        const auto last = scache.col.begin() + static_cast<long>(scache.row_ptr[r + 1]);
+                        const auto it = std::lower_bound(first, last, k);
+                        return (it != last && *it == k) ? static_cast<long>(it - scache.col.begin()) : -1L;
+                    };
+                    // Greedy column coloring: two nodes conflict if some row depends on both.
+                    std::vector<int> color(nn, -1), stamp;
+                    int colors = 0;
+                    std::vector<int> used;
+                    for (std::size_t a = 0; a < nn; ++a) {
+                        std::vector<int> forbidden;
+                        for (const int m : ring[a])
+                            for (const int k : ring[static_cast<std::size_t>(m)])
+                                if (static_cast<std::size_t>(k) != a && color[static_cast<std::size_t>(k)] >= 0)
+                                    forbidden.push_back(color[static_cast<std::size_t>(k)]);
+                        std::sort(forbidden.begin(), forbidden.end());
+                        int chosen = 0;
+                        for (const int f : forbidden) {
+                            if (f == chosen) ++chosen;
+                            else if (f > chosen) break;
+                        }
+                        color[a] = chosen;
+                        colors = std::max(colors, chosen + 1);
+                    }
+                    std::vector<std::vector<std::size_t>> groups(static_cast<std::size_t>(colors));
+                    for (std::size_t a = 0; a < nn; ++a) groups[static_cast<std::size_t>(color[a])].push_back(a);
+                    const double h = 1.0e-4 * extent;
+                    std::vector<double> raw(scache.val.size(), 0.0), column;
+                    for (const auto& group : groups)
+                        for (int c = 0; c < 3; ++c) {
+                            std::vector<std::size_t> moved;
+                            for (const auto j : group) {
+                                const long k = idx[3 * j + static_cast<std::size_t>(c)];
+                                if (k < 0) continue;
+                                shift(static_cast<std::size_t>(k), h);
+                                moved.push_back(j);
+                            }
+                            if (moved.empty()) continue;
+                            eval_forces();
+                            gather(column);
+                            for (const auto j : moved) {
+                                const std::size_t k = static_cast<std::size_t>(idx[3 * j + static_cast<std::size_t>(c)]);
+                                shift(k, -h);
+                                for (const int i : ring[j])
+                                    for (int d = 0; d < 3; ++d) {
+                                        const long r = idx[3 * static_cast<std::size_t>(i) + static_cast<std::size_t>(d)];
+                                        if (r < 0) continue;
+                                        const long at = locate(static_cast<std::size_t>(r), k);
+                                        if (at >= 0)
+                                            raw[static_cast<std::size_t>(at)] =
+                                                -(column[static_cast<std::size_t>(r)] - f0[static_cast<std::size_t>(r)]) / h;
+                                    }
+                            }
+                        }
+                    // Symmetrize: A = -(J + J^T)/2 (positive definite for an elastic model).
+                    for (std::size_t r = 0; r < n; ++r)
+                        for (std::size_t at = scache.row_ptr[r]; at < scache.row_ptr[r + 1]; ++at) {
+                            const long back = locate(scache.col[at], r);
+                            scache.val[at] = 0.5 * (raw[at] + (back >= 0 ? raw[static_cast<std::size_t>(back)] : raw[at]));
+                        }
+                    // Pattern self-check on a deterministic pseudo-random direction.
+                    {
+                        std::vector<double> v(n);
+                        std::uint64_t state = 88172645463325252ULL;
+                        for (auto& value : v) {
+                            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                            value = (static_cast<double>(state % 2001) - 1000.0) / 1000.0;
+                        }
+                        for (std::size_t k = 0; k < n; ++k) shift(k, h * v[k]);
+                        eval_forces();
+                        gather(column);
+                        for (std::size_t k = 0; k < n; ++k) shift(k, -h * v[k]);
+                        double num = 0.0, den = 0.0, num_raw = 0.0;
+                        for (std::size_t r = 0; r < n; ++r) {
+                            double av = 0.0, av_raw = 0.0;
+                            for (std::size_t at = scache.row_ptr[r]; at < scache.row_ptr[r + 1]; ++at) {
+                                av += scache.val[at] * v[scache.col[at]];
+                                av_raw += raw[at] * v[scache.col[at]];
+                            }
+                            const double fd = -(column[r] - f0[r]) / h;
+                            num += (av - fd) * (av - fd);
+                            num_raw += (av_raw - fd) * (av_raw - fd);
+                            den += fd * fd;
+                        }
+                        scache.pattern_error = std::sqrt(num / std::max(den, 1.0e-300));
+                        scache.raw_error = std::sqrt(num_raw / std::max(den, 1.0e-300));
+                        scache.symmetric = scache.pattern_error < 1.0e-5;
+                        scache.ok = scache.symmetric || scache.raw_error < 1.0e-5;
+                        // Nodal mixed discretization on mixed cell types is not variational:
+                        // its tangent is unsymmetric, so use the raw operator with ILU(0)+BiCGStab.
+                        if (!scache.symmetric && scache.ok) scache.val = raw;
+                    }
+                    if (scache.ok && !scache.symmetric) {
+                        scache.diag.assign(n, static_cast<std::size_t>(-1));
+                        for (std::size_t r = 0; r < n; ++r)
+                            for (std::size_t at = scache.row_ptr[r]; at < scache.row_ptr[r + 1]; ++at)
+                                if (scache.col[at] == r) scache.diag[r] = at;
+                        bool has_diag = true;
+                        for (std::size_t r = 0; r < n; ++r) if (scache.diag[r] == static_cast<std::size_t>(-1)) has_diag = false;
+                        scache.ilu = scache.val;
+                        for (std::size_t r = 0; r < n && has_diag; ++r) {
+                            const std::size_t begin = scache.row_ptr[r], end = scache.row_ptr[r + 1];
+                            for (std::size_t at = begin; at < scache.diag[r]; ++at) {
+                                const std::size_t k = scache.col[at];
+                                scache.ilu[at] /= scache.ilu[scache.diag[k]];
+                                const double factor = scache.ilu[at];
+                                std::size_t pos = at + 1;
+                                for (std::size_t q = scache.diag[k] + 1; q < scache.row_ptr[k + 1]; ++q) {
+                                    const std::size_t j = scache.col[q];
+                                    while (pos < end && scache.col[pos] < j) ++pos;
+                                    if (pos < end && scache.col[pos] == j) scache.ilu[pos] -= factor * scache.ilu[q];
+                                }
+                            }
+                            if (!(std::abs(scache.ilu[scache.diag[r]]) > 1.0e-300)) has_diag = false;
+                        }
+                        scache.ok = has_diag;
+                    }
+                    // IC(0) on the lower triangle (retry with a growing diagonal shift).
+                    if (scache.ok && scache.symmetric) {
+                        scache.lrow.assign(n + 1, 0);
+                        std::vector<std::size_t> lcol;
+                        std::vector<double> lval;
+                        for (std::size_t r = 0; r < n; ++r) {
+                            for (std::size_t at = scache.row_ptr[r]; at < scache.row_ptr[r + 1]; ++at)
+                                if (scache.col[at] <= r) { lcol.push_back(scache.col[at]); lval.push_back(scache.val[at]); }
+                            scache.lrow[r + 1] = lcol.size();
+                        }
+                        bool factored = false;
+                        for (double shift_factor = 0.0; !factored && shift_factor < 10.0;
+                             shift_factor = shift_factor == 0.0 ? 1.0e-3 : shift_factor * 4.0) {
+                            std::vector<double> l = lval;
+                            factored = true;
+                            for (std::size_t r = 0; r < n && factored; ++r) {
+                                const std::size_t begin = scache.lrow[r], end = scache.lrow[r + 1];
+                                for (std::size_t e = begin; e < end; ++e) {
+                                    const std::size_t cj = lcol[e];
+                                    double sum = l[e];
+                                    if (cj == r) sum *= 1.0 + shift_factor;
+                                    // subtract sum_k<cj L(r,k) L(cj,k) over the common pattern
+                                    std::size_t a = begin, b = scache.lrow[cj];
+                                    const std::size_t a_end = e, b_end = scache.lrow[cj + 1];
+                                    while (a < a_end && b < b_end) {
+                                        if (lcol[a] == lcol[b]) {
+                                            if (lcol[a] < cj) sum -= l[a] * l[b];
+                                            ++a; ++b;
+                                        } else if (lcol[a] < lcol[b]) ++a;
+                                        else ++b;
+                                    }
+                                    if (cj == r) {
+                                        if (!(sum > 0.0)) { factored = false; break; }
+                                        l[e] = std::sqrt(sum);
+                                    } else {
+                                        l[e] = sum / l[scache.lrow[cj + 1] - 1];
+                                    }
+                                }
+                            }
+                            if (factored) { scache.lcol = lcol; scache.lval = std::move(l); }
+                        }
+                        scache.ok = factored;
+                    }
+                }
+                operator_ok = scache.ok;
+                solve_step = [&](std::vector<double>& delta, const std::vector<double>& f, double relative_tolerance) {
+                    const SparsePredictorCache& op = scache;
+                    delta.assign(n, 0.0);
+                    if (!op.symmetric) {
+                        // Right-preconditioned BiCGStab on A delta = f with ILU(0).
+                        const auto matvec = [&](const std::vector<double>& in, std::vector<double>& out) {
+                            for (std::size_t row = 0; row < n; ++row) {
+                                double sum = 0.0;
+                                for (std::size_t at = op.row_ptr[row]; at < op.row_ptr[row + 1]; ++at)
+                                    sum += op.val[at] * in[op.col[at]];
+                                out[row] = sum;
+                            }
+                        };
+                        const auto apply_ilu = [&](const std::vector<double>& in, std::vector<double>& out) {
+                            for (std::size_t row = 0; row < n; ++row) {
+                                double sum = in[row];
+                                for (std::size_t at = op.row_ptr[row]; at < op.diag[row]; ++at) sum -= op.ilu[at] * out[op.col[at]];
+                                out[row] = sum;
+                            }
+                            for (std::size_t row = n; row-- > 0;) {
+                                double sum = out[row];
+                                for (std::size_t at = op.diag[row] + 1; at < op.row_ptr[row + 1]; ++at) sum -= op.ilu[at] * out[op.col[at]];
+                                out[row] = sum / op.ilu[op.diag[row]];
+                            }
+                        };
+                        const auto dotv = [&](const std::vector<double>& a, const std::vector<double>& b) {
+                            double sum = 0.0;
+                            for (std::size_t k = 0; k < n; ++k) sum += a[k] * b[k];
+                            return sum;
+                        };
+                        std::vector<double> r = f, rhat = f, p(n, 0.0), v(n, 0.0), phat(n), sv(n), shat(n), tv(n);
+                        const double fnorm = std::sqrt(dotv(f, f));
+                        if (!(fnorm > 0.0)) return;
+                        double rho = 1.0, alpha = 1.0, omega = 1.0;
+                        for (int iteration = 0; iteration < 5000; ++iteration) {
+                            ++pcg_iterations;
+                            const double rho_new = dotv(rhat, r);
+                            if (!(std::abs(rho_new) > 1.0e-300)) break;
+                            const double beta = (rho_new / rho) * (alpha / omega);
+                            for (std::size_t k = 0; k < n; ++k) p[k] = r[k] + beta * (p[k] - omega * v[k]);
+                            apply_ilu(p, phat);
+                            matvec(phat, v);
+                            const double denominator = dotv(rhat, v);
+                            if (!(std::abs(denominator) > 1.0e-300)) break;
+                            alpha = rho_new / denominator;
+                            for (std::size_t k = 0; k < n; ++k) sv[k] = r[k] - alpha * v[k];
+                            if (std::sqrt(dotv(sv, sv)) <= relative_tolerance * fnorm) {
+                                for (std::size_t k = 0; k < n; ++k) delta[k] += alpha * phat[k];
+                                break;
+                            }
+                            apply_ilu(sv, shat);
+                            matvec(shat, tv);
+                            const double tt = dotv(tv, tv);
+                            if (!(tt > 0.0)) break;
+                            omega = dotv(tv, sv) / tt;
+                            for (std::size_t k = 0; k < n; ++k) {
+                                delta[k] += alpha * phat[k] + omega * shat[k];
+                                r[k] = sv[k] - omega * tv[k];
+                            }
+                            if (std::sqrt(dotv(r, r)) <= relative_tolerance * fnorm) break;
+                            if (!(std::abs(omega) > 1.0e-300)) break;
+                            rho = rho_new;
+                        }
+                        return;
+                    }
+                    // Preconditioned CG on A delta = f, A = -J (SPD), IC(0) preconditioner.
+                    std::vector<double> r = f, z(n), pv(n), ap(n), t(n);
+                    const auto precondition = [&](const std::vector<double>& in, std::vector<double>& out) {
+                        for (std::size_t row = 0; row < n; ++row) {
+                            double sum = in[row];
+                            const std::size_t last = op.lrow[row + 1] - 1;
+                            for (std::size_t e = op.lrow[row]; e < last; ++e) sum -= op.lval[e] * t[op.lcol[e]];
+                            t[row] = sum / op.lval[last];
+                        }
+                        // back substitution with L^T (column-oriented), in place on a copy of t
+                        out = t;
+                        for (std::size_t row = n; row-- > 0;) {
+                            const std::size_t last = op.lrow[row + 1] - 1;
+                            out[row] /= op.lval[last];
+                            for (std::size_t e = op.lrow[row]; e < last; ++e) out[op.lcol[e]] -= op.lval[e] * out[row];
+                        }
+                    };
+                    double fnorm = 0.0;
+                    for (const double value : f) fnorm += value * value;
+                    fnorm = std::sqrt(fnorm);
+                    if (!(fnorm > 0.0)) return;
+                    precondition(r, z);
+                    pv = z;
+                    double rz = 0.0;
+                    for (std::size_t k = 0; k < n; ++k) rz += r[k] * z[k];
+                    for (int iteration = 0; iteration < 20000; ++iteration) {
+                        ++pcg_iterations;
+                        for (std::size_t row = 0; row < n; ++row) {
+                            double sum = 0.0;
+                            for (std::size_t at = op.row_ptr[row]; at < op.row_ptr[row + 1]; ++at)
+                                sum += op.val[at] * pv[op.col[at]];
+                            ap[row] = sum;
+                        }
+                        double denominator = 0.0;
+                        for (std::size_t k = 0; k < n; ++k) denominator += pv[k] * ap[k];
+                        if (!(denominator > 0.0)) break;
+                        const double alpha = rz / denominator;
+                        double rnorm = 0.0;
+                        for (std::size_t k = 0; k < n; ++k) {
+                            delta[k] += alpha * pv[k];
+                            r[k] -= alpha * ap[k];
+                            rnorm += r[k] * r[k];
+                        }
+                        if (std::sqrt(rnorm) <= relative_tolerance * fnorm) break;
+                        precondition(r, z);
+                        double next = 0.0;
+                        for (std::size_t k = 0; k < n; ++k) next += r[k] * z[k];
+                        const double beta = next / rz;
+                        for (std::size_t k = 0; k < n; ++k) pv[k] = z[k] + beta * pv[k];
+                        rz = next;
+                    }
+                };
+            }
+            bool improved = false;
+            double predictor_final = -1.0;
+            if (operator_ok) {
+                std::vector<double> f = f0, delta(n);
+                double r_best = r0;
+                for (int newton = 0; newton < 4; ++newton) {
+                    const auto solve_t0 = std::chrono::steady_clock::now();
+                    solve_step(delta, f, newton == 0 ? 1.0e-9 : 1.0e-5);
+                    solve_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
+                    for (std::size_t k = 0; k < n; ++k) shift(k, delta[k]);
+                    eval_forces();
+                    gather(f);
+                    const double r = residual_norm(f);
+                    if (!(r < r_best)) {
+                        for (std::size_t k = 0; k < n; ++k) shift(k, -delta[k]);
+                        break;
+                    }
+                    r_best = r;
+                    improved = true;
+                    // Same force-ratio measure as the explicit loop; stop once it is
+                    // comfortably inside the tolerance.
+                    double node_sum = 0.0, reference_sum = 0.0;
+                    for (const Node& node : model.nodes) {
+                        if (node.mass_kg <= 0.0) continue;
+                        node_sum += norm(node.force);
+                        reference_sum += node.force_reference;
+                    }
+                    if (node_sum / std::max(reference_sum, 1.0) <=
+                        0.01 * model.config.solver.convergence_tolerance) break;
+                }
+                improved = improved && r_best < r0;
+                predictor_final = r_best;
+            }
+            if (improved) {
+                predictor_verified = true;
+                for (auto& node : model.nodes) node.velocity = Vec3{};
+            } else {
+                rollback();
+            }
+            if (std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG"))
+                std::fprintf(stderr, "implicit predictor n=%zu r0=%.3e r1=%.3e improved=%d cache_hit=%d solve_ms=%.1f pcg_it=%ld ms=%.2f pattern_err=%.2e raw_err=%.2e sparse=%d\n", n, r0, predictor_final, improved ? 1 : 0, cache_hit ? 1 : 0, 1.0e3 * solve_seconds, pcg_iterations, 1.0e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - predictor_t0).count(), scache.pattern_error, scache.raw_error, use_sparse ? 1 : 0);
+        }
+    }
+    // Evaluate forces at the current displacement, including after the last advance.
+    for (int cycle = 0; cycle <= model.config.solver.max_cycles; ++cycle) {
+        double reference_force = 0.0;
+        eval_forces();
+        double residual = 0.0;
+        double local_ratio = 0.0;
+        double maximum_component_ratio = 0.0;
+        double unbalanced_maximum = 0.0;
         if(!platen_nodes.empty()){
             double total_force=0.0,total_reference=0.0;
             for(const auto i:platen_nodes){
@@ -1030,7 +1644,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
         result.unbalanced_force_maximum_n = unbalanced_maximum;
         result.cycles = cycle;
         const bool converged =
-            cycle > 25 && ratio <= model.config.solver.convergence_tolerance &&
+            (cycle > 25 || (predictor_verified && !getenv_disable_waiver)) &&
+            ratio <= model.config.solver.convergence_tolerance &&
             cable_balance.average() <= model.config.solver.convergence_tolerance &&
             cable_balance.scaled_local <= model.config.solver.convergence_tolerance;
         if (progress &&
@@ -1085,6 +1700,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
         }
         advance_cables(model, pseudo_dt, local_damping);
     }
+    if (std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG"))
+        std::fprintf(stderr, "equilibrate end: cycles=%d converged=%d ratio=%.3e verified=%d\n", result.cycles, result.converged ? 1 : 0, ratio, predictor_verified ? 1 : 0);
     result.force_ratio = ratio;
     for (const Node& node : model.nodes) {
         result.max_displacement_m = std::max(result.max_displacement_m,

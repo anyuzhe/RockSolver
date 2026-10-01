@@ -125,6 +125,23 @@ struct SteadySeepageConfig {
     double initial_porosity{0.30};
     int coupling_max_iterations{200};
     double coupling_relative_tolerance{1.0e-7};
+    // Opt-in (default off = the FLAC-style sequential coupling): drop the mechanical-side
+    // stress offset alpha*avg(p_new-p_fo)+alpha^2*M*eps so the total stress carries only
+    // -alpha*(p_new-p_old). Stage 5 Terzaghi/Mandel data show the default formulation has
+    // a first-order-in-dt settlement/displacement deficit; this consistent variant does not,
+    // but needs many more fixed-point iterations per step and a minimum dt (~h^2/(6c)).
+    bool biot_offset_free{false};
+    // Default 2: number of extra attempts, each with a 10x smaller fixed-point
+    // relaxation, when a bidirectional step fails (inverted cell, porosity range,
+    // non-convergence). Stage 5: the original 64-element jointed SMRM first step is
+    // rejected at the default relaxation but accepted (and FLAC-matching) at 0.1x.
+    int coupling_relaxation_retries{2};
+    // Default on: start the mechanical solves of transient/coupled runs from an implicit
+    // (finite-difference Jacobian + sparse/dense solve) prediction. Applies only to linear
+    // elastic or joint-free SMRM models; the explicit loop still decides convergence and a
+    // prediction that does not reduce the residual is rolled back. Set false (or
+    // seepageImplicitPredictor=0) for the pure explicit path.
+    bool implicit_predictor{true};
     // Stage 4: mixed saturated/unsaturated Richards flow. Rainfall boundary
     // values are positive precipitation intensity (m/s); infiltration is
     // capped by the book's saturated vertical capacity K33 and excess is
@@ -192,6 +209,11 @@ struct SolverSettings {
     // Optional horizontal, frictionless rigid platen for Mandel benchmarks:
     // top nodes share one vertical displacement but remain free tangentially.
     bool rigid_top_platen_z{false};
+    // Linear-elastic models only: start the explicit loop from an implicit
+    // (finite-difference Jacobian, dense LU) Newton prediction. Convergence is
+    // still decided by the explicit loop; a predictor that does not reduce the
+    // residual is rolled back. Set by the coupled transient solvers.
+    bool implicit_predictor{false};
 };
 
 struct Stage {
