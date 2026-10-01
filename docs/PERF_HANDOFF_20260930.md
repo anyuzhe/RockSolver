@@ -85,3 +85,7 @@
 - **WASM 已重编**(`build/wasm-release/`,emsdk 在 `~/tools/emsdk`:`source ~/tools/emsdk/emsdk_env.sh && cmake --build build/wasm-release --target rocksolver_wasm`),对该构建跑了既有 30 个 WASM 测试和 Stage 5 快速验收,全部通过。**但没有安装到 `smrm-vue/public/rocksolver/`:安装被权限检查拦截(发布资源),需要用户自己授权或手动拷贝 `rocksolver_wasm.js/.wasm`,并更新 `BUILD_INFO.json` 的 sha256/features/status 与 `src/workers/rocksolver.worker.js` 里 WASM 链接的 `?v=` 缓存标记;`kVersion` 故意不改(检查点头部含版本号,改了会让旧水位阶段记录无法恢复)。**
 - WASM 内存上限在 CMake 里是 2 GB;10 240 单元耦合算例原生峰值 1.25 GB,浏览器内是否放得下未测。
 
+
+## 13. 已发布 WASM 安装与规模实测(2026-10-01)
+- 用户授权后,新 WASM(sha 前缀 69e7ad9b86b05012)已装入 `smrm-vue/public/rocksolver/`,`BUILD_INFO.json` 与 worker 的 `?v=…-pred1` 已更新(smrm-vue 改动仍未提交)。上文"未安装"的描述已过时。
+- Node 22 下对已发布 WASM 实测默认预测器:432/1024/3456/8192/16000 个 C3D8,耗时 2.4/5.9/22/58/125 s,全部收敛、mass 误差 ≤1e-12;8192 单元 RSS 834 MB(16000 单元的 RSS 快照 620 MB 不是峰值,不可信)。明细见 `STAGE5_SCALE_LADDER_20260930.md` §6。**浏览器内(Web Worker)未测;带节理 SMRM/MC/界面/锚索不走预测器。**
