@@ -89,3 +89,7 @@
 ## 13. 已发布 WASM 安装与规模实测(2026-10-01)
 - 用户授权后,新 WASM(sha 前缀 69e7ad9b86b05012)已装入 `smrm-vue/public/rocksolver/`,`BUILD_INFO.json` 与 worker 的 `?v=…-pred1` 已更新(smrm-vue 改动仍未提交)。上文"未安装"的描述已过时。
 - Node 22 下对已发布 WASM 实测默认预测器:432/1024/3456/8192/16000 个 C3D8,耗时 2.4/5.9/22/58/125 s,全部收敛、mass 误差 ≤1e-12;8192 单元 RSS 834 MB(16000 单元的 RSS 快照 620 MB 不是峰值,不可信)。明细见 `STAGE5_SCALE_LADDER_20260930.md` §6。**浏览器内(Web Worker)未测;带节理 SMRM/MC/界面/锚索不走预测器。**
+
+## 14. 64 单元第二步与 FLAC 两步配对(2026-10-01)
+- Rock 默认设置下 64 单元 SMRM 双向耦合 0.5 s(两步 0.25 s)被接受,146 s,第二步质量误差 8.97e-7(门槛 1e-6,余量小)。FLAC 在 601 上追加第二个流体步(输入 `stage5_smrm64_biot_joint_twostep_20261001.dat`,t1 与旧单步逐字节相同)。t2 逐场最大差:p 65.0 Pa(0.52%)、ux/uz 0.50/0.20 μm、σ 1.6–3.2 Pa、孔隙率 2.4e-7,与 t1 同量级、不随时间累积。详见 `STAGE5_SMRM64_TWOSTEP_20261001.md`。
+- 仍未做:第三步及以后、逐子步质量/能量账、joint1 子区带逐一配对、复杂/混合网格与 FLAC 同网格配对。探针 `build/native-release/perf_20260930/s64_probe_2step.cpp`(环境变量 `ROCK_DT`;其退出码 2 只因硬编码历史态数为 2)。
