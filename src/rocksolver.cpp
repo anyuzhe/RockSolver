@@ -1020,9 +1020,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             if (node.fixed[2]) node.force.z = 0.0;
         }
     };
-    // Experimental implicit predictor (ROCK_IMPLICIT_PREDICTOR): for a linear
-    // elastic model (elastic, or SMRM without joints; no interfaces, cables,
-    // platen; support springs are linear) the nodal force is affine in displacement.
+    // Implicit predictor: for a linear elastic model (elastic, or SMRM without
+    // joints; no interfaces, cables, platen; support springs are linear) the nodal
+    // force is affine in displacement; jointed SMRM is handled by a per-call Jacobian.
     // Build its Jacobian by finite differences of eval_forces, take a few
     // Newton steps, and start the explicit loop from that state. The explicit
     // loop still decides convergence; a predictor that does not reduce the
@@ -1033,6 +1033,16 @@ StageResult equilibrate(RockModel& model, const std::string& name,
     // (it evaluates forces at that state). Only then is the 25-cycle minimum waived;
     // the force-ratio criterion itself is unchanged.
     bool predictor_verified = false;
+    // The predictor also handles SMRM with joints (state dependent tangent): the
+    // Jacobian is rebuilt on every call (never cached) and every finite-difference
+    // probe starts from the unchanged constitutive history. The explicit loop still
+    // decides convergence. ROCK_DISABLE_IMPLICIT_JOINTED restores the explicit path.
+    const bool jointed_predictor = std::getenv("ROCK_DISABLE_IMPLICIT_JOINTED") == nullptr;
+    bool jointed_model = false;
+    if (implicit_predictor && jointed_predictor)
+        for (const Zone& zone : model.zones)
+            if (zone.active && zone_material(model, zone).type == MaterialType::SMRM &&
+                !zone_material(model, zone).joints.empty()) { jointed_model = true; break; }
     if (implicit_predictor && model.cables.empty() &&
                model.interfaces.empty() &&
                !model.config.solver.large_strain &&
@@ -1041,7 +1051,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                                if (!zone.active) return true;
                                const auto& m = zone_material(model, zone);
                                return m.type == MaterialType::Elastic ||
-                                      (m.type == MaterialType::SMRM && m.joints.empty());
+                                      (m.type == MaterialType::SMRM && (m.joints.empty() || jointed_predictor));
                            })) {
         // A rigid top platen ties every platen node's vertical displacement:
         // it is one collective unknown whose residual is the total platen force.
@@ -1155,9 +1165,10 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                 mix(cell.nodes.data(), cell.nodes.size() * sizeof(cell.nodes[0]));
             }
             const bool use_sparse = platen_nodes.empty() &&
-                (n > 800 || std::getenv("ROCK_IMPLICIT_SPARSE") != nullptr);
+                ((n > 800 && std::getenv("ROCK_IMPLICIT_DENSE") == nullptr) || std::getenv("ROCK_IMPLICIT_SPARSE") != nullptr);
             static thread_local PredictorCache cache;
             static thread_local SparsePredictorCache scache;
+            if (jointed_model) { cache.valid = false; scache.valid = false; }
             bool operator_ok = false;
             std::function<void(std::vector<double>&, const std::vector<double>&, double)> solve_step;
             double solve_seconds = 0.0;
@@ -1316,6 +1327,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                             if (moved.empty()) continue;
                             eval_forces();
                             gather(column);
+                            // History dependent states must not drift between probes.
+                            if (jointed_model) model.zones = zones0;
                             for (const auto j : moved) {
                                 const std::size_t k = static_cast<std::size_t>(idx[3 * j + static_cast<std::size_t>(c)]);
                                 shift(k, -h);
@@ -1347,6 +1360,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                         for (std::size_t k = 0; k < n; ++k) shift(k, h * v[k]);
                         eval_forces();
                         gather(column);
+                        if (jointed_model) model.zones = zones0;
                         for (std::size_t k = 0; k < n; ++k) shift(k, -h * v[k]);
                         double num = 0.0, den = 0.0, num_raw = 0.0;
                         for (std::size_t r = 0; r < n; ++r) {
