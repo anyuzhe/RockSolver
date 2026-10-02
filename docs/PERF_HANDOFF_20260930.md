@@ -108,3 +108,6 @@
 
 ## 18. 混合网格复验(2026-10-01)
 - `STAGE5_MIXED_REVERIFY_20261001.md`:MIX9T(16 节点 C3D8+C3D6+C3D4,弹性固定储水)当前构建与 FLAC 前两步:孔压差 0.20%、位移差 0.08 μm,与此前报告一致;强制稀疏 ILU+BiCGStab 路径结果逐位相同;去偏置偏离 FLAC 5%。仍只有 16 节点,SMRM/动态/大混合网格开放项不变。
+
+## 19. Mandel 区带场 t=2 / 6.478 s(2026-10-02)
+- `STAGE5_MANDEL_ZONE_FIELDS_20261001.md` §7:20×2、dt=0.003125,去偏置对解析区带应力误差 0.5–2 kPa,FLAC 与现行 Rock 约 1e5 Pa,与 t=10 s 同向。smrm-vue 前端已拆分提交(7ebddab 前端功能、4f7b8cd 发布 WASM、c71f3e1 架构文档),新 WASM 已安装(cache 标记 pred2),前端 143 个测试全通过;用户自己的 WIP(.gitignore、RockResultViewer.vue、flac3dPackageImporter 相关)未动。
