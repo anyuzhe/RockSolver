@@ -111,3 +111,6 @@
 
 ## 19. Mandel 区带场 t=2 / 6.478 s(2026-10-02)
 - `STAGE5_MANDEL_ZONE_FIELDS_20261001.md` §7:20×2、dt=0.003125,去偏置对解析区带应力误差 0.5–2 kPa,FLAC 与现行 Rock 约 1e5 Pa,与 t=10 s 同向。smrm-vue 前端已拆分提交(7ebddab 前端功能、4f7b8cd 发布 WASM、c71f3e1 架构文档),新 WASM 已安装(cache 标记 pred2),前端 143 个测试全通过;用户自己的 WIP(.gitignore、RockResultViewer.vue、flac3dPackageImporter 相关)未动。
+
+## 20. 默认耦合公式决策材料(2026-10-02)
+- `STAGE5_BIOT_FORMULA_DECISION_20261002.md`:整合 FLAC 单步一致(32/64 单元、混合网格)、Terzaghi/Mandel 对解析(孔压、位移、区带应力)、迭代代价、dt/网格限制。建议(已采纳,未改代码):默认保持现行 FLAC 式;去偏置作为带适用条件的“高精度/解析一致”选项(前端提示文字已更新,smrm-vue 提交已含);现行公式必须做 dt 减半检查。重新评估条件见该文 §4。
