@@ -1608,16 +1608,23 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                 // predicted state only if it did not evolve any joint slip (h) or yield
                 // state relative to the state it started from; otherwise roll back.
                 if (improved && jointed_model) {
-                    for (std::size_t zi = 0; zi < model.zones.size() && improved; ++zi) {
+                    double max_dh = 0.0;
+                    std::size_t changed_zones = 0, yield_changes = 0;
+                    for (std::size_t zi = 0; zi < model.zones.size(); ++zi) {
                         const Zone& now = model.zones[zi];
                         const Zone& before = zones0[zi];
                         if (!now.active) continue;
-                        if (now.smrm_history.yield_state != before.smrm_history.yield_state) improved = false;
-                        for (std::size_t j = 0; j < now.smrm_history.joint_h.size() && improved; ++j)
-                            if (now.smrm_history.joint_h[j] > before.smrm_history.joint_h[j] + 1.0e-9) improved = false;
+                        bool changed = false;
+                        if (now.smrm_history.yield_state != before.smrm_history.yield_state) { ++yield_changes; changed = true; }
+                        for (std::size_t j = 0; j < now.smrm_history.joint_h.size(); ++j) {
+                            const double dh = now.smrm_history.joint_h[j] - before.smrm_history.joint_h[j];
+                            if (dh > 1.0e-9) { changed = true; max_dh = std::max(max_dh, dh); }
+                        }
+                        if (changed) ++changed_zones;
                     }
+                    if (changed_zones > 0) improved = false;
                     if (!improved && std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG"))
-                        std::fprintf(stderr, "implicit predictor rejected: joint slip/yield state evolved (path dependent)\n");
+                        std::fprintf(stderr, "implicit predictor rejected: joint slip/yield state evolved (path dependent): zones=%zu yield_changes=%zu max_dh=%.3e\n", changed_zones, yield_changes, max_dh);
                 }
                 predictor_final = r_best;
             }
