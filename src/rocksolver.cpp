@@ -1602,6 +1602,23 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                         0.01 * model.config.solver.convergence_tolerance) break;
                 }
                 improved = improved && r_best < r0;
+                // The incremental joint/yield state is path dependent: one Newton jump can
+                // reach a different equilibrium than the loading path the explicit loop
+                // follows (strong slip: displacements differed by 50%). Accept the
+                // predicted state only if it did not evolve any joint slip (h) or yield
+                // state relative to the state it started from; otherwise roll back.
+                if (improved && jointed_model) {
+                    for (std::size_t zi = 0; zi < model.zones.size() && improved; ++zi) {
+                        const Zone& now = model.zones[zi];
+                        const Zone& before = zones0[zi];
+                        if (!now.active) continue;
+                        if (now.smrm_history.yield_state != before.smrm_history.yield_state) improved = false;
+                        for (std::size_t j = 0; j < now.smrm_history.joint_h.size() && improved; ++j)
+                            if (now.smrm_history.joint_h[j] > before.smrm_history.joint_h[j] + 1.0e-9) improved = false;
+                    }
+                    if (!improved && std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG"))
+                        std::fprintf(stderr, "implicit predictor rejected: joint slip/yield state evolved (path dependent)\n");
+                }
                 predictor_final = r_best;
             }
             if (improved) {
