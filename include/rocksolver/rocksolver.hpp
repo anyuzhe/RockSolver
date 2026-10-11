@@ -74,6 +74,11 @@ struct HydraulicBoundary {
 // Hydraulic inputs are deliberately separate from JointSet's mechanical
 // stiffness.  The book's aperture law uses a stress-scale parameter, while
 // JointSet::normal_stiffness_pa_m has units Pa/m and is not interchangeable.
+// connectivity == kAutoJointConnectivity asks for the book's geometric volume
+// connectivity (Wu Faquan, Statistical Mechanics of Rock Masses, eq. 4.88/4.90,
+// 12.29), computed from all host joint sets by book_joint_connectivity().
+inline constexpr double kAutoJointConnectivity = -1.0;
+
 struct JointHydraulicParameters {
     bool enabled{false};
     double zero_stress_aperture_m{};
@@ -168,6 +173,13 @@ struct JointSet {
     double normal_stiffness_pa_m{1.0e11};
     double shear_stiffness_pa_m{5.0e10};
 };
+
+// Volume connectivity of every joint set j from the other sets i (book eq. 4.90a, 12.29):
+//   r_ji = 1/(2 lambda_i sin(theta_ij)),  C_ji = ((a_j + r_ji)/a_j)^2 exp(-3 r_ji/a_j),
+//   C_j = min(1, sum_i C_ji).
+// C_j multiplies the fully connected permeability g/(24 nu) lambda t^3 (I - nn) of eq. 7.20.
+// A set with no intersecting partner (one set only, parallel sets, zero density) has C_j = 0.
+std::vector<double> book_joint_connectivity(const std::vector<JointSet>& joints);
 
 struct MaterialParameters {
     MaterialType type{MaterialType::Elastic};

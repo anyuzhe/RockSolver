@@ -124,6 +124,34 @@ struct DerivedHydraulics {
     std::vector<std::array<double,3>> normal_stress_mpa;
 };
 
+} // namespace (reopened below)
+
+std::vector<double> book_joint_connectivity(const std::vector<JointSet>& joints){
+    std::vector<double> result(joints.size(),0.0);
+    std::vector<std::array<double,3>> normals;
+    for(const auto& joint:joints)normals.push_back(joint_direction_cosines(joint.dip_direction_deg,joint.dip_deg));
+    for(std::size_t j=0;j<joints.size();++j){
+        const double a_bar=joints[j].mean_radius_m;
+        if(!(a_bar>0.0)||!std::isfinite(a_bar))continue;
+        double total=0.0;
+        for(std::size_t i=0;i<joints.size();++i){
+            if(i==j)continue;
+            const double lambda_i=joints[i].normal_density_1_m;
+            if(!(lambda_i>0.0)||!std::isfinite(lambda_i))continue;
+            const auto& ni=normals[i];const auto& nj=normals[j];
+            const double cx=ni[1]*nj[2]-ni[2]*nj[1],cy=ni[2]*nj[0]-ni[0]*nj[2],cz=ni[0]*nj[1]-ni[1]*nj[0];
+            const double sin_theta=std::sqrt(cx*cx+cy*cy+cz*cz);
+            if(sin_theta<1.0e-9)continue;  // parallel sets never connect each other
+            const double r=1.0/(2.0*lambda_i*sin_theta);
+            total+=std::pow((a_bar+r)/a_bar,2.0)*std::exp(-3.0*r/a_bar);
+        }
+        result[j]=std::min(1.0,total);
+    }
+    return result;
+}
+
+namespace {
+
 DerivedHydraulics derive_zone_hydraulics(const RockModel& model) {
     const auto& config=model.config.seepage;
     DerivedHydraulics result;
@@ -141,12 +169,22 @@ DerivedHydraulics derive_zone_hydraulics(const RockModel& model) {
         for(const auto& hydraulic:config.joint_hydraulics)if(hydraulic.enabled){
             if(!std::isfinite(hydraulic.zero_stress_aperture_m)||hydraulic.zero_stress_aperture_m<=0.0 ||
                !std::isfinite(hydraulic.closure_stress_pa)||hydraulic.closure_stress_pa<=0.0 ||
-               !std::isfinite(hydraulic.connectivity)||hydraulic.connectivity<0.0||hydraulic.connectivity>1.0 ||
+               !std::isfinite(hydraulic.connectivity)||
+               (hydraulic.connectivity!=kAutoJointConnectivity&&(hydraulic.connectivity<0.0||hydraulic.connectivity>1.0)) ||
                !std::isfinite(hydraulic.minimum_aperture_m)||hydraulic.minimum_aperture_m<=0.0 ||
                !std::isfinite(hydraulic.maximum_aperture_m)||hydraulic.maximum_aperture_m<hydraulic.minimum_aperture_m)
                 throw std::invalid_argument("invalid SMRM joint hydraulic parameters");
         }
     }
+    std::vector<double> automatic_connectivity;
+    if(config.smrm_stress_permeability)
+        for(const auto& hydraulic:config.joint_hydraulics)
+            if(hydraulic.enabled&&hydraulic.connectivity==kAutoJointConnectivity){
+                if(model.config.material.joints.size()<2)
+                    throw std::invalid_argument("automatic joint connectivity needs at least two joint sets");
+                automatic_connectivity=book_joint_connectivity(model.config.material.joints);
+                break;
+            }
     for(std::size_t zi=0;zi<model.zones.size();++zi){
         const auto& zone=model.zones[zi];
         Tensor tensor=config.conductivity_m_s.at(zone.material_index);
@@ -173,8 +211,10 @@ DerivedHydraulics derive_zone_hydraulics(const RockModel& model) {
                                                  hydraulic.maximum_aperture_m);
                 result.aperture[zi][ji]=aperture;
                 result.normal_stress_mpa[zi][ji]=normal_compression*1.0e-6;
+                const double connectivity=hydraulic.connectivity==kAutoJointConnectivity?
+                    automatic_connectivity.at(ji):hydraulic.connectivity;
                 const double contribution=model.config.gravity_m_s2/(24.0*config.fluid_kinematic_viscosity_m2_s)*
-                    hydraulic.connectivity*std::max(0.0,joint.normal_density_1_m)*aperture*aperture*aperture;
+                    connectivity*std::max(0.0,joint.normal_density_1_m)*aperture*aperture*aperture;
                 tensor[0]+=contribution*(1.0-n[0]*n[0]);
                 tensor[1]+=contribution*(1.0-n[1]*n[1]);
                 tensor[2]+=contribution*(1.0-n[2]*n[2]);

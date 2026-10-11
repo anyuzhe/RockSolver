@@ -98,6 +98,54 @@ int main() {
             assert(diagnostics.joint_h[0]==expected_h);
         }
     }
+    // Book (Wu Faquan, Statistical Mechanics of Rock Masses) joint hydraulics.
+    {
+        using rocksolver::JointSet;
+        const auto joint=[](double dip_direction,double density,double radius){
+            JointSet j;j.dip_direction_deg=dip_direction;j.dip_deg=90.0;
+            j.normal_density_1_m=density;j.mean_radius_m=radius;return j;};
+        // Eq. 4.90/12.29: two orthogonal sets, a=1 m, lambda=1 /m => r=0.5 m,
+        // C = ((a+r)/a)^2 exp(-3r/a) = 2.25 exp(-1.5).
+        const auto two=rocksolver::book_joint_connectivity({joint(90.0,1.0,1.0),joint(0.0,1.0,1.0)});
+        const double expected=2.25*std::exp(-1.5);
+        assert(two.size()==2&&std::abs(two[0]-expected)<1.0e-12&&std::abs(two[1]-expected)<1.0e-12);
+        // One set, or parallel sets, never connect each other.
+        assert(rocksolver::book_joint_connectivity({joint(90.0,1.0,1.0)})[0]==0.0);
+        assert(rocksolver::book_joint_connectivity({joint(90.0,1.0,1.0),joint(90.0,1.0,1.0)})[0]==0.0);
+        // Dense partners: r -> 0 and C -> 1, and the sum over partners is capped at 1.
+        const auto dense=rocksolver::book_joint_connectivity(
+            {joint(90.0,1.0e6,1.0),joint(0.0,1.0e6,1.0),joint(45.0,1.0e6,1.0)});
+        assert(dense[0]<=1.0&&dense[0]>0.999);
+        // The seepage tensor uses g/(24 nu) * C * lambda * t^3 * (I - n n) (book 7.17b/7.20).
+        {
+            const auto conductivity_xx_gain=[&](double connectivity,double& aperture){
+                auto model=two_cell_model(0.25);
+                model.config.material.joints={joint(90.0,1.0,1.0),joint(0.0,1.0,1.0)};
+                model.config.seepage.joint_hydraulics.clear();
+                model.config.seepage.joint_hydraulics.push_back({.enabled=true,
+                    .zero_stress_aperture_m=1.0e-3,.closure_stress_pa=1.0e7,.connectivity=connectivity,
+                    .minimum_aperture_m=1.0e-8,.maximum_aperture_m=2.0e-3});
+                model.config.seepage.joint_hydraulics.push_back({.enabled=false,
+                    .zero_stress_aperture_m=1.0e-3,.closure_stress_pa=1.0e7,.connectivity=1.0,
+                    .minimum_aperture_m=1.0e-8,.maximum_aperture_m=2.0e-3});
+                const auto state=rocksolver::solve_steady_seepage(model);
+                assert(state.converged);
+                aperture=state.zone_joint_aperture_m.at(0)[0];
+                const auto k=state.zone_conductivity_m_s.at(0);
+                assert(std::abs(k[1]-1.0e-5)<1.0e-15);   // dip direction 90, dip 90: normal along y, no gain in yy
+                return k[0]-1.0e-5;                      // xx gain of that set
+            };
+            double aperture_manual=0.0,aperture_auto=0.0;
+            const double manual=conductivity_xx_gain(1.0,aperture_manual);
+            const double automatic=conductivity_xx_gain(rocksolver::kAutoJointConnectivity,aperture_auto);
+            const double nu=1.0e-6,g=9.81;
+            assert(std::abs(manual-g/(24.0*nu)*1.0*std::pow(aperture_manual,3))<1.0e-9*std::max(1.0,manual));
+            assert(std::abs(aperture_manual-aperture_auto)<1.0e-15);
+            assert(std::abs(automatic/manual-expected)<1.0e-9);
+            // Book 7.17b: lambda = 1 /m, t = 1e-2 m gives K ~ 0.4 m/s (g/(24 nu) = 4.09e5 at nu = 1e-6).
+            assert(std::abs(g/(24.0*nu)*1.0*std::pow(1.0e-2,3)-0.40875)<1.0e-9);
+        }
+    }
     // FLAC3D 7.00 R126, 9-cell mixed mesh under dry elastic gravity.
     // Nonuniform deformation distinguishes independent overlay tets from
     // incorrectly copying one constitutive state to every overlay pair.
