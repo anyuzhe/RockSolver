@@ -322,6 +322,23 @@ rocksolver::ModelConfig model_config(const std::string& text) {
     config.seepage.coupling_relaxation_retries=integer(web,"seepageCouplingRelaxationRetries",2);
     config.seepage.implicit_predictor=integer(web,"seepageImplicitPredictor",1)!=0;
     config.seepage.unsaturated=integer(web,"seepageUnsaturated",0)!=0;
+    {
+        auto& soft=config.seepage.wetting_softening;
+        soft.enabled=integer(web,"seepageWettingEnabled",0)!=0;
+        soft.shape=integer(web,"seepageWettingShape",0)==1?rocksolver::WettingShape::Exponential:rocksolver::WettingShape::Linear;
+        soft.exponent=number(web,"seepageWettingExponent",3.0);
+        soft.reversible=integer(web,"seepageWettingReversible",0)!=0;
+        // Wet values use the same units as the dry keys; a negative value keeps the dry one.
+        const auto wet=[&](const char* key,double scale){
+            const double value=number(web,key,-1.0);
+            return value<0.0?-1.0:value*scale;
+        };
+        soft.wet_elastic_modulus_pa=wet("seepageWetElasticModulusGpa",1.0e9);
+        soft.wet_cohesion_pa=wet("seepageWetCohesionMpa",1.0e6);
+        soft.wet_friction_deg=wet("seepageWetFrictionDeg",1.0);
+        soft.wet_tensile_strength_pa=wet("seepageWetTensileStrengthMpa",1.0e6);
+        soft.wet_ucs_pa=wet("seepageWetUcsMpa",1.0e6);
+    }
     config.seepage.flac_no_capillarity=integer(web,"seepageFlacNoCapillarity",0)!=0;
     config.seepage.initial_saturation=number(web,"seepageInitialSaturation",1.0);
     config.seepage.nonlinear_max_iterations=integer(web,"seepageNonlinearMaxIterations",50);
