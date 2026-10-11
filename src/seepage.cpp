@@ -1595,6 +1595,9 @@ RockResult solve_coupled_saturated_seepage_mechanics(
     model.hydraulic=initial;
     model.stages={{"Coupled initial equilibrium",StageType::Initial}};
     model.config.solver=mechanical_solver_settings(model.config);
+    // Experimental: solve the Mohr-Coulomb gravity equilibrium as one return mapping from
+    // the unstressed state (implicit chord) instead of the slow cycle-by-cycle explicit loop.
+    if(std::getenv("ROCK_MC_INITIAL_FROM_START"))model.config.solver.mc_step_from_start=true;
     auto previous_result=solve(model,progress);
     if(!previous_result.converged)
         throw std::runtime_error("bidirectional initial mechanical equilibrium did not converge");
@@ -1703,6 +1706,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         }
     double time=0.0;
     std::size_t step_index=0;
+    std::vector<std::string> acceptance_notes;
     try {
     while(time<config.duration_s-std::max(1.0,config.duration_s)*1.0e-14){
         const double next_time=std::min(config.duration_s,
@@ -1742,6 +1746,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         const bool adaptive_relaxation=model.config.material.type==MaterialType::MohrCoulomb;
         double current_relaxation=relaxation;
         std::vector<double> previous_residual;
+        std::vector<double> plateau_history;
         auto storage_guess=step_storage;
         auto fluid_only=flow_predictor(storage_guess);
         try{
@@ -1823,6 +1828,24 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 difference=std::max(difference,std::abs(new_strain[zi]-strain_guess[zi]));
                 magnitude=std::max(magnitude,std::abs(new_strain[zi]));
             }
+            // Mohr-Coulomb: individual overlay subzones of a yielded cell can trade volumetric
+            // strain without changing the cell (and therefore nodal) volumetric strain that
+            // drives the pore pressure. Judge convergence on the volume-weighted cell mean.
+            if(adaptive_relaxation&&!mechanical_model.physical_cells.empty()){
+                double cell_difference=0.0;
+                std::vector<char> in_cell(new_strain.size(),0);
+                for(const auto& cell:mechanical_model.physical_cells){
+                    double weighted=0.0,volume=0.0;
+                    for(const auto zi:cell.subzones){
+                        const double weight=mechanical_model.zones[zi].volume_m3*mechanical_model.zones[zi].integration_weight;
+                        weighted+=weight*(new_strain[zi]-strain_guess[zi]);volume+=weight;in_cell[zi]=1;
+                    }
+                    if(volume>0.0)cell_difference=std::max(cell_difference,std::abs(weighted/volume));
+                }
+                for(std::size_t zi=0;zi<new_strain.size();++zi)
+                    if(!in_cell[zi])cell_difference=std::max(cell_difference,std::abs(new_strain[zi]-strain_guess[zi]));
+                difference=cell_difference;
+            }
             last_difference=difference;last_magnitude=magnitude;
             if(std::getenv("ROCK_TRACE_COUPLING")){
                 std::size_t worst=0;
@@ -1899,9 +1922,26 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             // Near steady state the pressure scale can remain large while the
             // current step's flow and strain increments are tiny. Require the
             // accepted mechanical state to satisfy the same mass tolerance.
-            if(pressure_mismatch<=config.coupling_relative_tolerance*pressure_scale &&
+            // Perfectly plastic cells (psi = 0) can trade strain between modes that carry the
+            // same stress, so the cell-mean strain plateaus at ~1e-2 of the step strain even though
+            // the mechanical residual is converged. Only for Mohr-Coulomb: when the iteration has
+            // plateaued for 30 iterations and the relative mass error is below 1e-3, accept the step
+            // and report it (BIDIRECTIONAL_BIOT_PLASTIC_PLATEAU_ACCEPTED with the error).
+            plateau_history.push_back(difference);
+            bool plateau=false;
+            if(adaptive_relaxation&&modulus_mismatch<=config.coupling_relative_tolerance&&
+               actual_mass_error<=1.0e-3&&plateau_history.size()>=60){
+                const auto last=plateau_history.end();
+                const double recent=*std::min_element(last-30,last);
+                const double earlier=*std::min_element(last-60,last-30);
+                plateau=recent>=0.5*earlier;
+            }
+            if(plateau)acceptance_notes.push_back("BIDIRECTIONAL_BIOT_PLASTIC_PLATEAU_ACCEPTED at t="+
+                std::to_string(time+dt)+" s, relative mass error="+std::to_string(actual_mass_error)+
+                ", cell strain difference="+std::to_string(difference));
+            if((pressure_mismatch<=config.coupling_relative_tolerance*pressure_scale &&
                actual_mass_residual<=config.coupling_relative_tolerance*actual_mass_scale+mass_roundoff &&
-               modulus_mismatch<=config.coupling_relative_tolerance){
+               modulus_mismatch<=config.coupling_relative_tolerance)||plateau){
                 model=std::move(mechanical_model);
                 previous_result=std::move(result);
                 auto snapshot=fluid.history.back();
@@ -1974,6 +2014,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         return previous_result;
     }
     model.hydraulic.history=std::move(history);
+    for(auto& note:acceptance_notes)previous_result.warnings.push_back(std::move(note));
     previous_result.warnings.push_back(config.evolving_porosity_storage?
         "BIDIRECTIONAL_BIOT_INCOMPRESSIBLE_GRAINS_EVOLVING_STORAGE":
         model.config.material.type==MaterialType::SMRM?

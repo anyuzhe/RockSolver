@@ -1634,7 +1634,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                 if (!step_starts.empty()) {
                     // Mohr-Coulomb step-from-start: the elastic chord alone contracts too slowly
                     // once cells yield, so accelerate it with Anderson mixing (type II, depth 6).
-                    const int depth = 10, max_iterations = 3000;
+                    const int depth = 10, max_iterations = use_sparse ? 400 : 3000;
                     std::vector<double> x(n, 0.0), x_best(n, 0.0), step(n), x_prev, step_prev;
                     std::vector<std::vector<double>> delta_x, delta_step;
                     int best_iteration = 0;
