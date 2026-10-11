@@ -258,6 +258,7 @@ void nodal_mixed_strains_into(const RockModel& model,
 }
 
 const MaterialParameters& zone_material(const RockModel& model, const Zone& zone) {
+    if (zone.material_override) return *zone.material_override;
     return zone.material_index == 0 ? model.config.material
         : model.config.region_materials.at(zone.material_index - 1).material;
 }

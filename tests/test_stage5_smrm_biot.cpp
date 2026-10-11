@@ -638,6 +638,51 @@ int main() {
         assert(any_yield);
         assert(max_asymmetry<1.0);
         for(const auto& snapshot:yielding.hydraulic.history)assert(std::abs(snapshot.relative_mass_balance_error)<1.0e-6);
+        // Wetting softening (M2): factor law, irreversible peak, and the one-way driver
+        // reproduces a plain run at the wet modulus when the model is saturated (S=1).
+        {
+            rocksolver::WettingSoftening soft;soft.enabled=true;soft.shape=rocksolver::WettingShape::Linear;
+            assert(rocksolver::wetting_softening_factor(soft,0.0)==0.0&&
+                   rocksolver::wetting_softening_factor(soft,0.25)==0.25&&
+                   rocksolver::wetting_softening_factor(soft,2.0)==1.0);
+            soft.shape=rocksolver::WettingShape::Exponential;soft.exponent=3.0;
+            const double f_half=rocksolver::wetting_softening_factor(soft,0.5);
+            assert(std::abs(f_half-(1.0-std::exp(-1.5))/(1.0-std::exp(-3.0)))<1.0e-15&&f_half>0.5);
+            assert(std::abs(rocksolver::wetting_softening_factor(soft,1.0)-1.0)<1.0e-15);
+
+            auto base=column(false,1.0e12,30.0,1.0e20,0.15,0.05);
+            base.config.seepage.bidirectional_coupling=false;
+            base.config.seepage.mechanics_each_step=true;
+            base.config.material.elastic_modulus_pa=5.0e8;
+            auto softened=base;
+            softened.config.seepage.wetting_softening={.enabled=true,.shape=rocksolver::WettingShape::Linear,
+                .exponent=3.0,.reversible=false,.wet_elastic_modulus_pa=1.0e8,.wet_cohesion_pa=-1.0,
+                .wet_friction_deg=-1.0,.wet_tensile_strength_pa=-1.0,.wet_ucs_pa=-1.0};
+            auto plain=base;
+            plain.config.material.elastic_modulus_pa=1.0e8;
+            const auto softened_result=rocksolver::solve_transient_seepage_mechanics(softened);
+            const auto plain_result=rocksolver::solve_transient_seepage_mechanics(plain);
+            assert(softened_result.converged&&plain_result.converged);
+            double max_difference=0.0,max_displacement=0.0;
+            for(std::size_t i=0;i<softened.nodes.size();++i){
+                max_difference=std::max(max_difference,std::abs(softened.nodes[i].displacement.z-plain.nodes[i].displacement.z));
+                max_displacement=std::max(max_displacement,std::abs(plain.nodes[i].displacement.z));
+            }
+            assert(max_displacement>0.0&&max_difference<1.0e-9*max_displacement);
+            assert(softened.zones.front().material_override&&
+                   softened.zones.front().material_override->elastic_modulus_pa==1.0e8);
+            // Direct application: half wet -> half way; irreversible keeps the peak.
+            std::vector<double> peak;
+            std::vector<double> saturation(softened.zones.size(),0.5);
+            rocksolver::apply_wetting_softening(softened,saturation,peak);
+            assert(std::abs(softened.zones.front().material_override->elastic_modulus_pa-3.0e8)<1.0);
+            std::fill(saturation.begin(),saturation.end(),0.0);
+            rocksolver::apply_wetting_softening(softened,saturation,peak);
+            assert(std::abs(softened.zones.front().material_override->elastic_modulus_pa-3.0e8)<1.0);
+            softened.config.seepage.wetting_softening.reversible=true;
+            rocksolver::apply_wetting_softening(softened,saturation,peak);
+            assert(std::abs(softened.zones.front().material_override->elastic_modulus_pa-5.0e8)<1.0);
+        }
     }
     // Mohr-Coulomb return mapping at an axisymmetric (tied) stress state is symmetric.
     {

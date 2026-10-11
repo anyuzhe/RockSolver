@@ -1451,6 +1451,49 @@ SolverSettings mechanical_solver_settings(const ModelConfig& config){
 }
 }  // namespace
 
+double wetting_softening_factor(const WettingSoftening& softening,double saturation){
+    const double s=std::clamp(saturation,0.0,1.0);
+    if(softening.shape==WettingShape::Exponential&&softening.exponent>1.0e-9){
+        const double b=softening.exponent;
+        return (1.0-std::exp(-b*s))/(1.0-std::exp(-b));
+    }
+    return s;
+}
+
+void apply_wetting_softening(RockModel& model,const std::vector<double>& zone_saturation,
+                             std::vector<double>& peak){
+    const auto& softening=model.config.seepage.wetting_softening;
+    if(!softening.enabled)return;
+    if(zone_saturation.size()!=model.zones.size())
+        throw std::invalid_argument("wetting softening needs one saturation per zone");
+    if(peak.size()!=model.zones.size())peak.assign(model.zones.size(),0.0);
+    const auto& dry=model.config.material;
+    const auto blend=[](double dry_value,double wet_value,double factor){
+        return wet_value<0.0?dry_value:dry_value+(wet_value-dry_value)*factor;
+    };
+    // Zones with the same factor share one softened material.
+    std::map<double,std::shared_ptr<const MaterialParameters>> cache;
+    for(std::size_t zi=0;zi<model.zones.size();++zi){
+        auto& zone=model.zones[zi];
+        if(zone.material_index!=0)continue;   // region materials keep their own parameters
+        peak[zi]=std::max(peak[zi],std::clamp(zone_saturation[zi],0.0,1.0));
+        const double basis=softening.reversible?std::clamp(zone_saturation[zi],0.0,1.0):peak[zi];
+        const double factor=wetting_softening_factor(softening,basis);
+        auto& entry=cache[factor];
+        if(!entry){
+            auto material=std::make_shared<MaterialParameters>(dry);
+            material->elastic_modulus_pa=blend(dry.elastic_modulus_pa,softening.wet_elastic_modulus_pa,factor);
+            material->cohesion_pa=blend(dry.cohesion_pa,softening.wet_cohesion_pa,factor);
+            material->friction_deg=blend(dry.friction_deg,softening.wet_friction_deg,factor);
+            material->tensile_strength_pa=blend(dry.tensile_strength_pa,softening.wet_tensile_strength_pa,factor);
+            material->ucs_pa=blend(dry.ucs_pa,softening.wet_ucs_pa,factor);
+            if(material->dilation_deg>material->friction_deg)material->dilation_deg=material->friction_deg;
+            entry=std::move(material);
+        }
+        zone.material_override=entry;
+    }
+}
+
 RockResult solve_coupled_saturated_seepage_mechanics(
     RockModel& model,const ProgressCallback& progress) {
     const auto config=model.config.seepage;
@@ -1899,12 +1942,21 @@ RockResult solve_steady_seepage_mechanics(RockModel& model,const ProgressCallbac
         result.warnings.push_back("STEADY_SEEPAGE_ONLY");
         return result;
     }
+    if(model.config.seepage.wetting_softening.enabled){
+        std::vector<double> peak;
+        auto saturation=model.hydraulic.zone_saturation;
+        if(saturation.size()!=model.zones.size())saturation.assign(model.zones.size(),1.0);
+        apply_wetting_softening(model,saturation,peak);
+    }
     return solve(model,progress);
 }
 
 RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCallback& progress) {
-    if(model.config.seepage.bidirectional_coupling)
+    if(model.config.seepage.bidirectional_coupling){
+        if(model.config.seepage.wetting_softening.enabled)
+            throw std::invalid_argument("wetting softening is not available with two-way Biot coupling");
         return solve_coupled_saturated_seepage_mechanics(model,progress);
+    }
     auto hydraulic=solve_transient_seepage(model);
     if(!hydraulic.converged)
         throw std::runtime_error("transient seepage linear solver did not converge");
@@ -1950,8 +2002,19 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
     };
 
     auto history=hydraulic.history;
+    std::vector<double> wetting_peak;
+    const auto soften=[&](const HydraulicState& state){
+        if(!model.config.seepage.wetting_softening.enabled)return;
+        auto saturation=state.zone_saturation;
+        if(saturation.size()!=model.zones.size())saturation.assign(model.zones.size(),1.0);
+        apply_wetting_softening(model,saturation,wetting_peak);
+    };
     if(!model.config.seepage.mechanics_each_step){
         model.hydraulic=hydraulic;
+        if(model.config.seepage.wetting_softening.enabled){
+            // Final-time-only: the history of saturation still decides the irreversible peak.
+            for(const auto& snapshot:history)soften(state_from_snapshot(snapshot));
+        }
         model.config.solver=mechanical_solver_settings(model.config);
         auto result=solve(model,progress);
         capture_mechanics(history.back());
@@ -1961,11 +2024,13 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
     }
 
     model.hydraulic=state_from_snapshot(history.front());
+    soften(model.hydraulic);
     model.config.solver=mechanical_solver_settings(model.config);
     auto result=solve(model,progress);
     capture_mechanics(history.front());
     for(std::size_t i=1;i<history.size();++i){
         const auto next=state_from_snapshot(history[i]);
+        soften(next);
         result=continue_hydraulic_stage(model,result,next,mechanical_solver_settings(model.config),progress);
         capture_mechanics(history[i]);
     }

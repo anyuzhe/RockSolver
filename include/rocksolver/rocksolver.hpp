@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -96,6 +97,27 @@ struct UnsaturatedHydraulicParameters {
     double mualem_l{0.5};
 };
 
+// Wetting/saturation softening of the host material (M2). The strength and stiffness
+// parameters interpolate between the dry values (the host MaterialParameters) and the
+// wet values below as P = P_dry + (P_wet - P_dry) * f(S); a negative wet value keeps the
+// dry one. Poisson's ratio and the joint sets are never changed. Stress is carried over
+// unchanged and the model re-equilibrates at the new parameters.
+enum class WettingShape { Linear, Exponential };
+struct WettingSoftening {
+    bool enabled{false};
+    WettingShape shape{WettingShape::Linear};
+    // Exponential shape f=(1-exp(-b S))/(1-exp(-b)); b>0.
+    double exponent{3.0};
+    // false: use the highest saturation a zone has reached (irreversible);
+    // true: follow the current saturation.
+    bool reversible{false};
+    double wet_elastic_modulus_pa{-1.0};
+    double wet_cohesion_pa{-1.0};
+    double wet_friction_deg{-1.0};
+    double wet_tensile_strength_pa{-1.0};
+    double wet_ucs_pa{-1.0};
+};
+
 struct SteadySeepageConfig {
     bool enabled{false};
     bool solve_mechanics{false};
@@ -127,6 +149,7 @@ struct SteadySeepageConfig {
     // Opt-in small-strain, incompressible-grain (alpha=1) law:
     // n=1-(1-n0)/J and M=n0*M0/n, with J relative to t=0 equilibrium.
     bool evolving_porosity_storage{false};
+    WettingSoftening wetting_softening;
     double initial_porosity{0.30};
     int coupling_max_iterations{200};
     double coupling_relative_tolerance{1.0e-7};
@@ -453,6 +476,8 @@ struct Zone {
     double failure_index{0.0};
     std::uint8_t plastic_state{0};
     JointState joint_state{JointState::None};
+    // Softened copy of the host material (wetting softening); null = use the config.
+    std::shared_ptr<const MaterialParameters> material_override;
 };
 
 struct PhysicalCell {
@@ -553,6 +578,14 @@ RockResult continue_water_stage(RockModel&, const RockResult& previous,
                                 const WaterConfig& water,
                                 const SolverSettings& solver,
                                 const ProgressCallback& = {});
+// Wetting softening factor f(S) in [0,1] (0 dry, 1 wet).
+double wetting_softening_factor(const WettingSoftening& softening, double saturation);
+// Assigns every zone a softened copy of the host material for the given zone
+// saturations. `peak` (one entry per zone, start with zeros) keeps the highest
+// saturation reached and is used unless the softening is reversible.
+void apply_wetting_softening(RockModel& model, const std::vector<double>& zone_saturation,
+                             std::vector<double>& peak);
+
 RockResult continue_hydraulic_stage(RockModel&, const RockResult& previous,
                                     const HydraulicState& hydraulic,
                                     const SolverSettings& solver,
