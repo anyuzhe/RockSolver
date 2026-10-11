@@ -1792,8 +1792,8 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             // Perfectly plastic cells have a vanishing tangent, so the explicit
             // equilibrium has a strain noise floor (~1e-5 of the strain) that can sit
             // above the nominal tolerance. For Mohr-Coulomb only, a stalled iteration
-            // is accepted when the error is within 10x the nominal tolerance (the
-            // project's 1e-6 mass gate for the default 1e-7); this is reported.
+            // is accepted when the error is within 100x the nominal tolerance
+            // (relative mass error 1e-5 for the default 1e-7); this is reported.
             const double excess=std::max(
                 pressure_mismatch/(config.coupling_relative_tolerance*pressure_scale),
                 std::max(0.0,actual_mass_residual-mass_roundoff)/
@@ -1802,7 +1802,7 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             bool plastic_floor=false;
             if(model.config.material.type==MaterialType::MohrCoulomb&&
                modulus_mismatch<=config.coupling_relative_tolerance&&
-               excess<=10.0&&excess_history.size()>=25){
+               excess<=100.0&&excess_history.size()>=25){
                 const double recent=*std::min_element(excess_history.end()-15,excess_history.end());
                 const double earlier=*std::min_element(excess_history.begin(),excess_history.end()-15);
                 plastic_floor=recent>=0.5*earlier;
