@@ -549,4 +549,79 @@ int main() {
     assert(std::find(evolving_result.warnings.begin(),evolving_result.warnings.end(),
         "BIDIRECTIONAL_BIOT_INCOMPRESSIBLE_GRAINS_EVOLVING_STORAGE")!=
         evolving_result.warnings.end());
+
+    // Mohr-Coulomb two-way Biot: with a strength that is never reached the
+    // plastic code path must reproduce the elastic Terzaghi column.
+    {
+        const int layers=6;
+        const auto column=[&](bool mohr_coulomb){
+            std::string mesh="*NODE\n";
+            const auto id=[&](int x,int y,int z){return 1+x+2*(y+2*z);};
+            for(int z=0;z<=layers;++z)for(int y=0;y<=1;++y)for(int x=0;x<=1;++x)
+                mesh+=std::to_string(id(x,y,z))+","+std::to_string(x)+","+std::to_string(y)+","+std::to_string(z*20.0/layers)+"\n";
+            mesh+="*ELEMENT,TYPE=C3D8,ELSET=HOST\n";
+            for(int z=0;z<layers;++z)
+                mesh+=std::to_string(z+1)+","+std::to_string(id(0,0,z))+","+std::to_string(id(1,0,z))+","+
+                    std::to_string(id(1,1,z))+","+std::to_string(id(0,1,z))+","+std::to_string(id(0,0,z+1))+","+
+                    std::to_string(id(1,0,z+1))+","+std::to_string(id(1,1,z+1))+","+std::to_string(id(0,1,z+1))+"\n";
+            const double undrained=-1.0e5/(5.0e8+4.0*2.0e8/3.0+4.0e9);
+            rocksolver::ModelConfig config;
+            config.scenario=rocksolver::Scenario::Slope;
+            config.initial_stress_x_pa=(5.0e8-2.0*2.0e8/3.0+4.0e9)*undrained;
+            config.initial_stress_y_pa=config.initial_stress_x_pa;
+            config.initial_stress_z_pa=-1.0e5;
+            config.gravity_m_s2=0.001;
+            config.material.type=mohr_coulomb?rocksolver::MaterialType::MohrCoulomb:rocksolver::MaterialType::Elastic;
+            config.material.density_kg_m3=2300.0;
+            config.material.elastic_modulus_pa=9.0*5.0e8*2.0e8/(3.0*5.0e8+2.0e8);
+            config.material.poisson_ratio=(3.0*5.0e8-2.0*2.0e8)/(2.0*(3.0*5.0e8+2.0e8));
+            config.material.cohesion_pa=1.0e12;config.material.friction_deg=30.0;
+            config.material.tensile_strength_pa=1.0e20;
+            config.solver.max_cycles=200000;config.solver.convergence_tolerance=1.0e-12;
+            config.solver.nodal_mixed_discretization=true;
+            config.seepage.enabled=true;config.seepage.transient=true;
+            config.seepage.solve_mechanics=true;config.seepage.bidirectional_coupling=true;
+            config.seepage.biot_coefficient=1.0;config.seepage.biot_modulus_pa=4.0e9;
+            config.seepage.relative_tolerance=1.0e-14;
+            config.seepage.coupling_relative_tolerance=1.0e-7;
+            config.seepage.coupling_max_iterations=200;
+            config.seepage.initial_head_m=83916.0;
+            config.seepage.conductivity_m_s={{{1e-10,1e-10,1e-10,0,0,0}}};
+            config.seepage.specific_storage_1_m={1.0};
+            config.seepage.duration_s=0.15;config.seepage.time_step_s=0.05;
+            config.seepage.boundaries={
+                {.name="drained top",.kind=rocksolver::HydraulicBoundaryKind::PorePressure,
+                 .selector=rocksolver::HydraulicBoundarySelector::ZMax,.value=0.0},
+                {.name="sealed base",.kind=rocksolver::HydraulicBoundaryKind::NoFlow,
+                 .selector=rocksolver::HydraulicBoundarySelector::ZMin}};
+            auto model=rocksolver::import_abaqus_c3d4_text(mesh,config);
+            for(auto& node:model.nodes){
+                node.fixed={node.position.x<1e-9||node.position.x>1.0-1e-9,
+                            node.position.y<1e-9||node.position.y>1.0-1e-9,node.position.z<1e-9};
+                node.displacement.z=undrained*node.position.z;
+            }
+            for(auto& zone:model.zones)zone.strain[2]=undrained;
+            return model;
+        };
+        auto elastic=column(false);
+        auto plastic=column(true);
+        const auto elastic_result=rocksolver::solve_transient_seepage_mechanics(elastic);
+        const auto plastic_result=rocksolver::solve_transient_seepage_mechanics(plastic);
+        assert(elastic_result.converged&&plastic_result.converged);
+        assert(std::find(plastic_result.warnings.begin(),plastic_result.warnings.end(),
+            "BIDIRECTIONAL_BIOT_MOHR_COULOMB_EXPLICIT_PLASTIC_RELAXATION")!=plastic_result.warnings.end());
+        const auto& pe=elastic.hydraulic.history.back();
+        const auto& pp=plastic.hydraulic.history.back();
+        assert(pe.nodal_pore_pressure_pa.size()==pp.nodal_pore_pressure_pa.size());
+        double max_dp=0.0,max_pressure=0.0,max_duz=0.0,max_uz=0.0;
+        for(std::size_t i=0;i<pe.nodal_pore_pressure_pa.size();++i){
+            max_dp=std::max(max_dp,std::abs(pe.nodal_pore_pressure_pa[i]-pp.nodal_pore_pressure_pa[i]));
+            max_pressure=std::max(max_pressure,std::abs(pe.nodal_pore_pressure_pa[i]));
+            max_duz=std::max(max_duz,std::abs(pe.nodal_displacement_m[i].z-pp.nodal_displacement_m[i].z));
+            max_uz=std::max(max_uz,std::abs(pe.nodal_displacement_m[i].z));
+        }
+        assert(max_dp<1.0e-6*max_pressure);
+        assert(max_duz<1.0e-6*max_uz);
+        assert(std::abs(pp.relative_mass_balance_error)<1.0e-6);
+    }
 }
