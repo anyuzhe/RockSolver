@@ -272,8 +272,8 @@ int main() {
     const auto wet_result = rocksolver::solve(wet_model);
     assert(dry_result.converged && wet_result.converged);
     assert(std::abs(dry_model.zones[0].stress_pa[0] - wet_model.zones[0].stress_pa[0]) < 1.0e-6);
-    assert(wet_model.zones[0].smrm.joint_normal_stress_mpa[0] <
-           dry_model.zones[0].smrm.joint_normal_stress_mpa[0]);
+    assert(wet_model.zones[0].smrm->joint_normal_stress_mpa[0] <
+           dry_model.zones[0].smrm->joint_normal_stress_mpa[0]);
     assert(rocksolver::result_to_json(wet_model, wet_result).find("\"porePressureMpa\"") != std::string::npos);
     rocksolver::RockModel restored_wet;
     rocksolver::RockResult restored_wet_result;

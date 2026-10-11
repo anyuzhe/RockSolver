@@ -458,6 +458,31 @@ struct Node {
     bool supported{false};
 };
 
+// SMRM diagnostics are ~0.5 kB per zone and only meaningful for SMRM zones, so they are
+// allocated on first mutable access. Reading an untouched value yields the defaults,
+// exactly what a fresh Zone used to hold.
+class LazySMRMDiagnostics {
+public:
+    LazySMRMDiagnostics() = default;
+    LazySMRMDiagnostics(const LazySMRMDiagnostics& other)
+        : value_(other.value_ ? std::make_unique<SMRMDiagnostics>(*other.value_) : nullptr) {}
+    LazySMRMDiagnostics& operator=(const LazySMRMDiagnostics& other) {
+        if (this != &other) value_ = other.value_ ? std::make_unique<SMRMDiagnostics>(*other.value_) : nullptr;
+        return *this;
+    }
+    LazySMRMDiagnostics(LazySMRMDiagnostics&&) noexcept = default;
+    LazySMRMDiagnostics& operator=(LazySMRMDiagnostics&&) noexcept = default;
+    const SMRMDiagnostics& get() const { static const SMRMDiagnostics defaults{}; return value_ ? *value_ : defaults; }
+    SMRMDiagnostics& mut() { if (!value_) value_ = std::make_unique<SMRMDiagnostics>(); return *value_; }
+    const SMRMDiagnostics* operator->() const { return &get(); }
+    SMRMDiagnostics* operator->() { return &mut(); }
+    void reset() { value_.reset(); }
+    void assign(const SMRMDiagnostics& value) { value_ = std::make_unique<SMRMDiagnostics>(value); }
+    bool allocated() const { return static_cast<bool>(value_); }
+private:
+    std::unique_ptr<SMRMDiagnostics> value_;
+};
+
 struct Zone {
     int id{};
     std::size_t material_index{0};  // 0 = host; otherwise region_materials[index - 1]
@@ -470,7 +495,7 @@ struct Zone {
     std::array<double, 6> strain{};     // xx, yy, zz, gamma_xy, gamma_xz, gamma_yz
     Matrix6 tangent_pa{};
     SMRMHistory smrm_history;
-    SMRMDiagnostics smrm;
+    LazySMRMDiagnostics smrm;
     double volume_m3{0.0};
     double reinforce_requirement{0.0};
     double failure_index{0.0};

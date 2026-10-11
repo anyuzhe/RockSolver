@@ -359,11 +359,11 @@ int main() {
     assert(first_result.converged);
     for(const auto& zone:first.zones)if(zone.active){
         const auto& joint=first.config.material.joints.front();
-        const double normal=std::max(0.0,zone.smrm.joint_normal_stress_mpa[0]);
+        const double normal=std::max(0.0,zone.smrm->joint_normal_stress_mpa[0]);
         const double closed=joint.cohesion_pa*1.0e-6+
             normal*std::tan(joint.friction_deg*std::acos(-1.0)/180.0);
-        const double effective=(1.0-zone.smrm.joint_k[0])*closed;
-        assert(std::abs(zone.smrm.joint_shear_strength_mpa[0]-effective)<1.0e-9);
+        const double effective=(1.0-zone.smrm->joint_k[0])*closed;
+        assert(std::abs(zone.smrm->joint_shear_strength_mpa[0]-effective)<1.0e-9);
     }
     for(const auto* version:{"0.13.0-rainfall-unsaturated","0.13.13-biot-equilibrium-history",
                             "0.13.14-flow-free-residual","0.13.20-json-roundtrip",

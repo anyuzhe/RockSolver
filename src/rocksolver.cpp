@@ -391,7 +391,7 @@ void update_zone_state(RockModel& model, Zone& zone,
     if (material.type == MaterialType::SMRM) {
         updated = update_smrm_increment(
             material, zone.parent_volume_m3 > 0 ? zone.parent_volume_m3 : zone.volume_m3, increment,
-            effective_stress, zone.smrm_history, zone.smrm, zone.tangent_pa);
+            effective_stress, zone.smrm_history, zone.smrm.mut(), zone.tangent_pa);
     } else if (material.type == MaterialType::MohrCoulomb && !g_elastic_probe) {
         updated = update_mohr_coulomb_increment(
             material, increment, effective_stress, zone.plastic_state, zone.tangent_pa);
@@ -407,20 +407,20 @@ void update_zone_state(RockModel& model, Zone& zone,
     zone.stress_pa = effective_stress;
     zone.strain = strain;
     if (material.type == MaterialType::SMRM) {
-        zone.failure_index = zone.smrm.failure_probability;
-        zone.reinforce_requirement = zone.smrm.reinforce_requirement_mpa;
-        zone.plastic_state = zone.smrm.yield_state;
-        if ((zone.smrm.yield_state & 2U) != 0U) {
+        zone.failure_index = zone.smrm->failure_probability;
+        zone.reinforce_requirement = zone.smrm->reinforce_requirement_mpa;
+        zone.plastic_state = zone.smrm->yield_state;
+        if ((zone.smrm->yield_state & 2U) != 0U) {
             zone.joint_state = JointState::TensionFailure;
-        } else if ((zone.smrm.yield_state & 1U) != 0U) {
+        } else if ((zone.smrm->yield_state & 1U) != 0U) {
             zone.joint_state = JointState::ShearFailure;
         } else {
             const bool open = std::any_of(
-                zone.smrm.joint_normal_stress_mpa.begin(),
-                zone.smrm.joint_normal_stress_mpa.end(),
+                zone.smrm->joint_normal_stress_mpa.begin(),
+                zone.smrm->joint_normal_stress_mpa.end(),
                 [](double value) { return value < 0.0; });
             const bool sliding = std::any_of(
-                zone.smrm.joint_h.begin(), zone.smrm.joint_h.end(),
+                zone.smrm->joint_h.begin(), zone.smrm->joint_h.end(),
                 [](double value) { return value > 1.0e-12; });
             zone.joint_state = open ? JointState::Open
                                      : (sliding ? JointState::Sliding
@@ -428,7 +428,7 @@ void update_zone_state(RockModel& model, Zone& zone,
         }
         if (zone.material_index != 0 && material.joints.empty()) zone.joint_state = JointState::None;
     } else if (material.type == MaterialType::MohrCoulomb) {
-        zone.smrm = {};
+        zone.smrm.reset();
         zone.failure_index = zone.plastic_state ? 1.0 : 0.0;
         zone.reinforce_requirement = 0.0;
         if ((zone.plastic_state & 0x0AU) != 0U)
@@ -438,7 +438,7 @@ void update_zone_state(RockModel& model, Zone& zone,
         else
             zone.joint_state = JointState::None;
     } else {
-        zone.smrm = {};
+        zone.smrm.reset();
         zone.failure_index = 0.0;
         zone.reinforce_requirement = 0.0;
         zone.plastic_state = 0;
@@ -485,7 +485,7 @@ void initialize_material_state(RockModel& model) {
         if (material.type == MaterialType::SMRM) {
             initialized = update_smrm_increment(
                 material, zone.parent_volume_m3 > 0 ? zone.parent_volume_m3 : zone.volume_m3,
-                zero_increment, effective_stress, zone.smrm_history, zone.smrm,
+                zero_increment, effective_stress, zone.smrm_history, zone.smrm.mut(),
                 zone.tangent_pa);
         } else if (material.type == MaterialType::MohrCoulomb) {
             initialized = update_mohr_coulomb_increment(
@@ -862,7 +862,7 @@ void deactivate_tunnel_segment(RockModel& model, double start, double end) {
             zone.stress_pa.fill(0.0);
             zone.strain.fill(0.0);
             zone.tangent_pa = {};
-            zone.smrm = {};
+            zone.smrm.reset();
             zone.smrm_history = {};
         }
     }
@@ -2305,7 +2305,7 @@ static RockResult solve_stages(RockModel& model, const ProgressCallback& progres
         if (zone.active) {
             result.max_reinforce_requirement = std::max(
                 result.max_reinforce_requirement,
-                std::abs(zone.smrm.reinforce_requirement_mpa));
+                std::abs(zone.smrm->reinforce_requirement_mpa));
         }
     }
     if (!result.converged) {
@@ -2809,7 +2809,7 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         out << '\"' << name << "\":[";
         for (std::size_t i = 0; i < model.zones.size(); ++i) {
             if (i) out << ',';
-            const double value = static_cast<double>(getter(model.zones[i].smrm));
+            const double value = static_cast<double>(getter(model.zones[i].smrm.get()));
             out << (std::isfinite(value) ? value : 0.0);
         }
         out << ']';
@@ -2820,7 +2820,7 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         out << '\"' << name << "\":[";
         for (std::size_t i = 0; i < model.zones.size(); ++i) {
             if (i) out << ',';
-            write_numeric_array(out, getter(model.zones[i].smrm));
+            write_numeric_array(out, getter(model.zones[i].smrm.get()));
         }
         out << ']';
     };

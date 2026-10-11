@@ -15,6 +15,8 @@ template<class A> void checkpoint_fields(A& a, InterfaceState& v) { a(v.config,v
 template<class A> void checkpoint_fields(A& a, WaterConfig& v) { a(v.enabled,v.table_z_m,v.density_kg_m3,v.plane_enabled,v.plane_origin_m,v.plane_normal,v.auto_saturated_density,v.saturated_densities_kg_m3,v.external_enabled,v.external_surface_z_m,v.external_density_kg_m3,v.external_outward_direction,v.external_min_alignment); }
 template<class A> void checkpoint_fields(A& a, ModelConfig& v) { a(v.scenario,v.nx,v.ny,v.nz,v.length_m,v.width_m,v.height_m,v.slope_angle_deg,v.tunnel_radius_x_m,v.tunnel_radius_z_m,v.initial_stress_x_pa,v.initial_stress_y_pa,v.initial_stress_z_pa,v.gravity_m_s2,v.excavation_steps,v.support_stiffness_n_m,v.material,v.region_materials,v.strength_reduction_interfaces_only,v.strength_reduction_continuum_only,v.interfaces,v.solver,v.cables,v.water); }
 template<class A> void checkpoint_fields(A& a, Node& v) { a(v.id,v.position,v.displacement,v.velocity,v.force,v.dynamic_mass,v.support_reference,v.fixed,v.mass_kg,v.force_reference,v.supported); }
+template<class A> void checkpoint_fields(A& a, SMRMDiagnostics& v);
+template<class A> void checkpoint_fields(A& a, LazySMRMDiagnostics& v);
 template<class A> void checkpoint_fields(A& a, Zone& v) { a(v.id,v.material_index,v.material_group,v.nodes,v.integration_weight,v.parent_volume_m3,v.active,v.stress_pa,v.strain,v.tangent_pa,v.smrm_history,v.smrm,v.volume_m3,v.reinforce_requirement,v.failure_index,v.plastic_state,v.joint_state); }
 template<class A> void checkpoint_fields(A& a, PhysicalCell& v) { a(v.id,v.nodes,v.subzones); }
 template<class A> void checkpoint_fields(A& a, RockModel& v) { a(v.version,v.name,v.scenario,v.config,v.nodes,v.zones,v.physical_cells,v.stages,v.cables,v.interfaces,v.initialize_interface_stresses,v.cable_physical_host_interpolation,v.cable_effective_confinement); }
@@ -79,6 +81,19 @@ struct CheckpointReader {
     void one(std::vector<bool>& v) { v.resize(count()); for(std::size_t i=0;i<v.size();++i){bool x;one(x);v[i]=x;} }
 };
 
+// Same bytes as a plain SMRMDiagnostics; the lazy value is only allocated when it differs
+// from the defaults, so non-SMRM zones round-trip without the 0.5 kB allocation.
+template<class A> void checkpoint_fields(A& a, LazySMRMDiagnostics& v) {
+    SMRMDiagnostics value = v.get();
+    checkpoint_fields(a, value);
+    std::string encoded, defaults;
+    CheckpointWriter value_writer{encoded};
+    CheckpointWriter default_writer{defaults};
+    SMRMDiagnostics blank{};
+    checkpoint_fields(value_writer, value);
+    checkpoint_fields(default_writer, blank);
+    if (encoded != defaults) v.assign(value); else v.reset();
+}
 // 0.9.4 distributed Cable load through the physical C3D8 cell but did not
 // subtract fixed pore pressure from the Cable grout's effective confinement.
 void read_checkpoint_094(CheckpointReader& a, RockModel& m, RockResult& r) {
