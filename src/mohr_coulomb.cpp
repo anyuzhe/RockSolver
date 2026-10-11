@@ -13,6 +13,7 @@ constexpr std::uint8_t kShearNow = 0x01;
 constexpr std::uint8_t kTensionNow = 0x02;
 constexpr std::uint8_t kShearPast = 0x04;
 constexpr std::uint8_t kTensionPast = 0x08;
+constexpr double kTieTolerance = 1.0e-8;
 
 struct PrincipalFrame {
     std::array<double, 3> values{}; // ascending, tension positive
@@ -151,9 +152,37 @@ bool update_mohr_coulomb_increment(
     const double ftz = p3 - tension;
 
     if (fsd > 0.0 && fsd >= ftz) {
-        p1 += fs * sc1;
-        p2 += fs * sc2;
-        p3 += fs * sc3;
+        // Axisymmetric states (two equal principal stresses) sit on an edge of the
+        // Mohr-Coulomb surface. The single-face correction would change only one of the
+        // two tied stresses, and which one flips with round-off, so correct both faces
+        // with the same plastic multiplier instead (Koiter edge return).
+        const double scale = std::abs(p1) + std::abs(p3) + 1.0;
+        const double tie_tol = kTieTolerance * scale;
+        const bool tie_upper = std::abs(p3 - p2) <= tie_tol;   // p2 == p3
+        const bool tie_lower = !tie_upper && std::abs(p2 - p1) <= tie_tol;   // p1 == p2
+        if (tie_upper || tie_lower) {
+            const std::array<double, 3> grad_a{-1.0, 0.0, nph};
+            const std::array<double, 3> flow_a{1.0, 0.0, -nps};
+            const std::array<double, 3> flow_b = tie_upper ? std::array<double, 3>{1.0, -nps, 0.0}
+                                                           : std::array<double, 3>{0.0, 1.0, -nps};
+            std::array<double, 3> flow{flow_a[0] + flow_b[0], flow_a[1] + flow_b[1], flow_a[2] + flow_b[2]};
+            const std::array<double, 3> stress_change{
+                e1 * flow[0] + e2 * (flow[1] + flow[2]),
+                e1 * flow[1] + e2 * (flow[0] + flow[2]),
+                e1 * flow[2] + e2 * (flow[0] + flow[1])};
+            const double denominator = grad_a[0] * stress_change[0] + grad_a[1] * stress_change[1] +
+                                       grad_a[2] * stress_change[2];
+            if (std::abs(denominator) > kEps) {
+                const double lambda = fs / denominator;
+                p1 -= lambda * stress_change[0];
+                p2 -= lambda * stress_change[1];
+                p3 -= lambda * stress_change[2];
+            }
+        } else {
+            p1 += fs * sc1;
+            p2 += fs * sc2;
+            p3 += fs * sc3;
+        }
         plastic_state |= kShearNow;
     } else if (ftz > 0.0 && ftz >= fsd) {
         const double ftx = p1 - tension;

@@ -554,7 +554,7 @@ int main() {
     // plastic code path must reproduce the elastic Terzaghi column.
     {
         const int layers=6;
-        const auto column=[&](bool mohr_coulomb){
+        const auto column=[&](bool mohr_coulomb,double cohesion,double friction,double tension,double duration,double step){
             std::string mesh="*NODE\n";
             const auto id=[&](int x,int y,int z){return 1+x+2*(y+2*z);};
             for(int z=0;z<=layers;++z)for(int y=0;y<=1;++y)for(int x=0;x<=1;++x)
@@ -575,8 +575,8 @@ int main() {
             config.material.density_kg_m3=2300.0;
             config.material.elastic_modulus_pa=9.0*5.0e8*2.0e8/(3.0*5.0e8+2.0e8);
             config.material.poisson_ratio=(3.0*5.0e8-2.0*2.0e8)/(2.0*(3.0*5.0e8+2.0e8));
-            config.material.cohesion_pa=1.0e12;config.material.friction_deg=30.0;
-            config.material.tensile_strength_pa=1.0e20;
+            config.material.cohesion_pa=cohesion;config.material.friction_deg=friction;
+            config.material.tensile_strength_pa=tension;
             config.solver.max_cycles=200000;config.solver.convergence_tolerance=1.0e-12;
             config.solver.nodal_mixed_discretization=true;
             config.seepage.enabled=true;config.seepage.transient=true;
@@ -588,7 +588,7 @@ int main() {
             config.seepage.initial_head_m=83916.0;
             config.seepage.conductivity_m_s={{{1e-10,1e-10,1e-10,0,0,0}}};
             config.seepage.specific_storage_1_m={1.0};
-            config.seepage.duration_s=0.15;config.seepage.time_step_s=0.05;
+            config.seepage.duration_s=duration;config.seepage.time_step_s=step;
             config.seepage.boundaries={
                 {.name="drained top",.kind=rocksolver::HydraulicBoundaryKind::PorePressure,
                  .selector=rocksolver::HydraulicBoundarySelector::ZMax,.value=0.0},
@@ -603,13 +603,13 @@ int main() {
             for(auto& zone:model.zones)zone.strain[2]=undrained;
             return model;
         };
-        auto elastic=column(false);
-        auto plastic=column(true);
+        auto elastic=column(false,1.0e12,30.0,1.0e20,0.15,0.05);
+        auto plastic=column(true,1.0e12,30.0,1.0e20,0.15,0.05);
         const auto elastic_result=rocksolver::solve_transient_seepage_mechanics(elastic);
         const auto plastic_result=rocksolver::solve_transient_seepage_mechanics(plastic);
         assert(elastic_result.converged&&plastic_result.converged);
         assert(std::find(plastic_result.warnings.begin(),plastic_result.warnings.end(),
-            "BIDIRECTIONAL_BIOT_MOHR_COULOMB_EXPLICIT_PLASTIC_RELAXATION")!=plastic_result.warnings.end());
+            "BIDIRECTIONAL_BIOT_MOHR_COULOMB_STEP_RETURN_MAPPING")!=plastic_result.warnings.end());
         const auto& pe=elastic.hydraulic.history.back();
         const auto& pp=plastic.hydraulic.history.back();
         assert(pe.nodal_pore_pressure_pa.size()==pp.nodal_pore_pressure_pa.size());
@@ -623,5 +623,38 @@ int main() {
         assert(max_dp<1.0e-6*max_pressure);
         assert(max_duz<1.0e-6*max_uz);
         assert(std::abs(pp.relative_mass_balance_error)<1.0e-6);
+        // A column that really yields (c=3.5 kPa, phi=5 deg) must converge to the nominal
+        // coupling tolerance, with symmetric lateral stresses (edge return).
+        auto yielding=column(true,3500.0,5.0,40004.9,1.5,0.15);
+        const auto yielding_result=rocksolver::solve_transient_seepage_mechanics(yielding);
+        if(!yielding_result.converged)for(const auto& w:yielding_result.warnings)std::cerr<<w<<"\n";
+        assert(yielding_result.converged);
+        bool any_yield=false;
+        double max_asymmetry=0.0;
+        for(const auto& zone:yielding.zones){
+            any_yield=any_yield||(zone.plastic_state&5)!=0;
+            max_asymmetry=std::max(max_asymmetry,std::abs(zone.stress_pa[0]-zone.stress_pa[1]));
+        }
+        assert(any_yield);
+        assert(max_asymmetry<1.0);
+        for(const auto& snapshot:yielding.hydraulic.history)assert(std::abs(snapshot.relative_mass_balance_error)<1.0e-6);
+    }
+    // Mohr-Coulomb return mapping at an axisymmetric (tied) stress state is symmetric.
+    {
+        rocksolver::MaterialParameters material;
+        material.type=rocksolver::MaterialType::MohrCoulomb;
+        material.elastic_modulus_pa=1.0e9;material.poisson_ratio=0.3;
+        material.cohesion_pa=3500.0;material.friction_deg=5.0;material.dilation_deg=0.0;
+        material.tensile_strength_pa=40004.9;
+        for(const double perturbation:{0.0,1.0e-9,-1.0e-9}){
+            std::array<double,6> stress{-50000.0+perturbation,-50000.0,-110000.0,0,0,0};
+            std::uint8_t state=0;rocksolver::Matrix6 tangent{};
+            assert(rocksolver::update_mohr_coulomb_increment(material,{},stress,state,tangent));
+            assert(std::abs(stress[0]-stress[1])<1.0e-3&&(state&1)!=0);
+            // the corrected state lies on the yield surface
+            const double n_phi=(1.0+std::sin(5.0*M_PI/180.0))/(1.0-std::sin(5.0*M_PI/180.0));
+            const double f=n_phi*stress[0]-stress[2]-2.0*3500.0*std::sqrt(n_phi);
+            assert(std::abs(f)<1.0);
+        }
     }
 }

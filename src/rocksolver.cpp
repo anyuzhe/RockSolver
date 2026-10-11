@@ -351,20 +351,39 @@ double continuum_biot_coefficient(const RockModel& model) {
     return model.config.seepage.enabled ? model.config.seepage.biot_coefficient : 1.0;
 }
 
+// While true, Mohr-Coulomb zones respond elastically. The implicit predictor uses it to
+// build the elastic (initial-stiffness) operator, a robust chord for perfectly plastic cells.
+thread_local bool g_elastic_probe = false;
+struct ElasticProbeGuard {
+    bool engaged;
+    explicit ElasticProbeGuard(bool on) : engaged(on) { if (on) g_elastic_probe = true; }
+    ~ElasticProbeGuard() { if (engaged) g_elastic_probe = false; }
+};
+
+struct ZoneStepStart {
+    std::array<double, 6> stress_pa{};
+    std::array<double, 6> strain{};
+    std::uint8_t plastic_state{0};
+};
+
 void update_zone_state(RockModel& model, Zone& zone,
                        double pore_pressure_pa,
-                       const std::array<double, 6>* prescribed_strain = nullptr) {
+                       const std::array<double, 6>* prescribed_strain = nullptr,
+                       const ZoneStepStart* step_start = nullptr) {
     const TetGeometry geometry = tetra_geometry(model, zone);
     zone.volume_m3 = geometry.volume;
     const std::array<double, 6> strain =
         prescribed_strain ? *prescribed_strain : total_zone_strain(model, zone);
     const MaterialParameters& material = zone_material(model, zone);
     std::array<double, 6> increment{};
+    const bool from_start = step_start && material.type == MaterialType::MohrCoulomb;
     for (std::size_t component = 0; component < increment.size(); ++component)
-        increment[component] = strain[component] - zone.strain[component];
+        increment[component] = strain[component] -
+            (from_start ? step_start->strain[component] : zone.strain[component]);
     // Keep total stress for force equilibrium; FLAC's constitutive models see
     // effective stress (tension-positive total stress + pore pressure * I).
-    std::array<double, 6> effective_stress = zone.stress_pa;
+    std::array<double, 6> effective_stress = from_start ? step_start->stress_pa : zone.stress_pa;
+    if (from_start) zone.plastic_state = step_start->plastic_state;
     for (int i = 0; i < 3; ++i) effective_stress[i] +=
         continuum_biot_coefficient(model)*pore_pressure_pa;
     bool updated = false;
@@ -372,7 +391,7 @@ void update_zone_state(RockModel& model, Zone& zone,
         updated = update_smrm_increment(
             material, zone.parent_volume_m3 > 0 ? zone.parent_volume_m3 : zone.volume_m3, increment,
             effective_stress, zone.smrm_history, zone.smrm, zone.tangent_pa);
-    } else if (material.type == MaterialType::MohrCoulomb) {
+    } else if (material.type == MaterialType::MohrCoulomb && !g_elastic_probe) {
         updated = update_mohr_coulomb_increment(
             material, increment, effective_stress, zone.plastic_state, zone.tangent_pa);
     } else {
@@ -942,6 +961,14 @@ StageResult equilibrate(RockModel& model, const std::string& name,
     double ratio = std::numeric_limits<double>::infinity();
     const int progress_interval =
         std::max(1, model.config.solver.max_cycles / 100);
+    std::vector<ZoneStepStart> step_starts;
+    if (model.config.solver.mc_step_from_start &&
+        std::any_of(model.zones.begin(), model.zones.end(), [&](const Zone& zone) {
+            return zone.active && zone_material(model, zone).type == MaterialType::MohrCoulomb; })) {
+        step_starts.resize(model.zones.size());
+        for (std::size_t zi = 0; zi < model.zones.size(); ++zi)
+            step_starts[zi] = {model.zones[zi].stress_pa, model.zones[zi].strain, model.zones[zi].plastic_state};
+    }
     // Nodal force evaluation at the current displacement (one cycle's force
     // half). Shared by the explicit loop and the implicit predictor.
     const auto eval_forces = [&]() {
@@ -994,7 +1021,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             if (!zone.active) continue;
             update_zone_state(
                 model, zone, pore_pressure[zi],
-                mixed_strain.empty() ? nullptr : &mixed_strain[zi]);
+                mixed_strain.empty() ? nullptr : &mixed_strain[zi],
+                step_starts.empty() ? nullptr : &step_starts[zi]);
         }
         for (const auto& cell : model.physical_cells)
             if (cell.nodes.size()!=4) enforce_cell_mean_stress(model, cell);
@@ -1043,6 +1071,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
         for (const Zone& zone : model.zones)
             if (zone.active && zone_material(model, zone).type == MaterialType::SMRM &&
                 !zone_material(model, zone).joints.empty()) { jointed_model = true; break; }
+    // Mohr-Coulomb in step-from-start mode: nonlinear (state dependent tangent), so the
+    // Jacobian is rebuilt per call exactly like the jointed case.
+    if (implicit_predictor && !step_starts.empty()) jointed_model = true;
     if (implicit_predictor && model.cables.empty() &&
                model.interfaces.empty() &&
                !model.config.solver.large_strain &&
@@ -1051,6 +1082,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                                if (!zone.active) return true;
                                const auto& m = zone_material(model, zone);
                                return m.type == MaterialType::Elastic ||
+                                      (m.type == MaterialType::MohrCoulomb && !step_starts.empty()) ||
                                       (m.type == MaterialType::SMRM && (m.joints.empty() || jointed_predictor));
                            })) {
         // A rigid top platen ties every platen node's vertical displacement:
@@ -1173,12 +1205,23 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             std::function<void(std::vector<double>&, const std::vector<double>&, double)> solve_step;
             double solve_seconds = 0.0;
             long pcg_iterations = 0;
+            std::function<void(const std::vector<double>&)> rebuild_dense;
             if (!use_sparse) {
-                if (!(cache.valid && cache.signature == signature && cache.n == n)) {
-                    const double h = 1.0e-4 * extent;
+                // Finite-difference Jacobian + LU about the current displacement; `base`
+                // holds the forces there.
+                rebuild_dense = [&](const std::vector<double>& base_forces) {
+                    const double h = (step_starts.empty() ? 1.0e-4 : 1.0e-7) * extent;
                     std::vector<double>& jac = cache.lu;
                     jac.assign(n * n, 0.0);
                     std::vector<double> column;  // jac[row*n+col]
+                    ElasticProbeGuard elastic_probe(!step_starts.empty());
+                    std::vector<double> elastic_base;
+                    if (elastic_probe.engaged) {
+                        eval_forces();
+                        gather(elastic_base);
+                        model.zones = zones0;
+                    }
+                    const std::vector<double>& base = elastic_probe.engaged ? elastic_base : base_forces;
                     for (std::size_t j = 0; j < n; ++j) {
                         shift(j, h);
                         eval_forces();
@@ -1186,7 +1229,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                         shift(j, -h);
                         model.zones = zones0;
                         for (std::size_t i = 0; i < n; ++i)
-                            jac[i * n + j] = (column[i] - f0[i]) / h;
+                            jac[i * n + j] = (column[i] - base[i]) / h;
                     }
                     // LU with partial pivoting (in place).
                     cache.piv.assign(n, 0);
@@ -1212,7 +1255,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                     cache.n = n;
                     cache.valid = true;
                     cache_hit = false;
-                }
+                };
+                if (!(cache.valid && cache.signature == signature && cache.n == n)) rebuild_dense(f0);
                 operator_ok = cache.ok;
                 solve_step = [&](std::vector<double>& delta, const std::vector<double>& f, double) {
                     const std::vector<double>& jac = cache.lu;
@@ -1313,8 +1357,16 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                     }
                     std::vector<std::vector<std::size_t>> groups(static_cast<std::size_t>(colors));
                     for (std::size_t a = 0; a < nn; ++a) groups[static_cast<std::size_t>(color[a])].push_back(a);
-                    const double h = 1.0e-4 * extent;
+                    const double h = (step_starts.empty() ? 1.0e-4 : 1.0e-7) * extent;
                     std::vector<double> raw(scache.val.size(), 0.0), column;
+                    ElasticProbeGuard sparse_elastic_probe(!step_starts.empty());
+                    std::vector<double> elastic_base_sparse;
+                    if (sparse_elastic_probe.engaged) {
+                        eval_forces();
+                        gather(elastic_base_sparse);
+                        model.zones = zones0;
+                    }
+                    const std::vector<double>& fbase = sparse_elastic_probe.engaged ? elastic_base_sparse : f0;
                     for (const auto& group : groups)
                         for (int c = 0; c < 3; ++c) {
                             std::vector<std::size_t> moved;
@@ -1339,7 +1391,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                                         const long at = locate(static_cast<std::size_t>(r), k);
                                         if (at >= 0)
                                             raw[static_cast<std::size_t>(at)] =
-                                                -(column[static_cast<std::size_t>(r)] - f0[static_cast<std::size_t>(r)]) / h;
+                                                -(column[static_cast<std::size_t>(r)] - fbase[static_cast<std::size_t>(r)]) / h;
                                     }
                             }
                         }
@@ -1369,7 +1421,7 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                                 av += scache.val[at] * v[scache.col[at]];
                                 av_raw += raw[at] * v[scache.col[at]];
                             }
-                            const double fd = -(column[r] - f0[r]) / h;
+                            const double fd = -(column[r] - fbase[r]) / h;
                             num += (av - fd) * (av - fd);
                             num_raw += (av_raw - fd) * (av_raw - fd);
                             den += fd * fd;
@@ -1576,18 +1628,27 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             if (operator_ok) {
                 std::vector<double> f = f0, delta(n);
                 double r_best = r0;
-                for (int newton = 0; newton < 4; ++newton) {
+                for (int newton = 0; newton < (step_starts.empty() ? 4 : 40); ++newton) {
                     const auto solve_t0 = std::chrono::steady_clock::now();
                     solve_step(delta, f, newton == 0 ? 1.0e-9 : 1.0e-5);
                     solve_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
-                    for (std::size_t k = 0; k < n; ++k) shift(k, delta[k]);
-                    eval_forces();
-                    gather(f);
-                    const double r = residual_norm(f);
-                    if (!(r < r_best)) {
-                        for (std::size_t k = 0; k < n; ++k) shift(k, -delta[k]);
-                        break;
+                    // Nonlinear (Mohr-Coulomb step-from-start) Newton steps are damped by
+                    // halving until the residual decreases; the other paths take the full step.
+                    const int max_backtracks = step_starts.empty() ? 1 : 8;
+                    double step_scale = 1.0, r = 0.0;
+                    bool accepted_step = false;
+                    for (int backtrack = 0; backtrack < max_backtracks; ++backtrack) {
+                        for (std::size_t k = 0; k < n; ++k) shift(k, step_scale * delta[k]);
+                        eval_forces();
+                        gather(f);
+                        r = residual_norm(f);
+                        if (r < r_best) { accepted_step = true; break; }
+                        for (std::size_t k = 0; k < n; ++k) shift(k, -step_scale * delta[k]);
+                        step_scale *= 0.5;
                     }
+                    if (std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG") && !step_starts.empty())
+                        std::fprintf(stderr, "  newton %d: accepted=%d scale=%.4g r=%.4e (best %.4e)\n", newton, accepted_step ? 1 : 0, step_scale, r, r_best);
+                    if (!accepted_step) break;
                     r_best = r;
                     improved = true;
                     // Same force-ratio measure as the explicit loop; stop once it is

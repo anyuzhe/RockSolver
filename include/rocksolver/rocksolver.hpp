@@ -226,6 +226,12 @@ struct SolverSettings {
     // still decided by the explicit loop; a predictor that does not reduce the
     // residual is rolled back. Set by the coupled transient solvers.
     bool implicit_predictor{false};
+    // Mohr-Coulomb only: evaluate every force pass as one return mapping from the
+    // state at the start of the solve (the strain increment of the whole stage)
+    // instead of accumulating per-cycle increments. The result then depends only on
+    // the nodal displacements, not on the pseudo-time path of the explicit loop.
+    // Set by the two-way Biot solver, whose steps are small increments.
+    bool mc_step_from_start{false};
 };
 
 struct Stage {

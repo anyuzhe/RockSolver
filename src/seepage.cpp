@@ -1482,6 +1482,11 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         !(config.initial_porosity>0.0&&config.initial_porosity<1.0)))
         throw std::invalid_argument("evolving porosity/storage requires alpha=1 and 0<n0<1");
 
+    const auto coupled_settings=[&]{
+        auto settings=mechanical_solver_settings(model.config);
+        settings.mc_step_from_start=std::getenv("ROCK_MC_INCREMENTAL")==nullptr;
+        return settings;
+    };
     const double rho_g=config.fluid_density_kg_m3*model.config.gravity_m_s2;
     HydraulicState initial;
     initial.valid=true;initial.converged=true;
@@ -1604,7 +1609,6 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         }
     double time=0.0;
     std::size_t step_index=0;
-    std::vector<std::string> acceptance_notes;
     try {
     while(time<config.duration_s-std::max(1.0,config.duration_s)*1.0e-14){
         const double next_time=std::min(config.duration_s,
@@ -1641,9 +1645,11 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         for(int attempt=0;attempt<attempts&&!accepted;++attempt){
         const double relaxation=base_relaxation*(attempt==0?1.0:std::pow(0.1,attempt));
         std::vector<double> strain_guess(model.zones.size(),0.0);
+        const bool adaptive_relaxation=model.config.material.type==MaterialType::MohrCoulomb;
+        double current_relaxation=relaxation;
+        std::vector<double> previous_residual;
         auto storage_guess=step_storage;
         auto fluid_only=flow_predictor(storage_guess);
-        std::vector<double> excess_history;
         try{
         if(!fluid_only.converged)
             throw std::runtime_error("bidirectional flow-only predictor did not converge");
@@ -1706,9 +1712,14 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             auto result=previous_result;
             if(unchanged)mechanical_model.hydraulic=fluid;
             else result=continue_hydraulic_stage(
-                mechanical_model,previous_result,fluid,mechanical_solver_settings(model.config),progress);
-            if(!result.converged)
-                throw std::runtime_error("bidirectional mechanical step did not converge");
+                mechanical_model,previous_result,fluid,coupled_settings(),progress);
+            if(!result.converged){
+                std::ostringstream message;
+                message<<std::setprecision(8)<<"bidirectional mechanical step did not converge at t="<<time+dt
+                    <<" s (coupling iteration "<<iteration<<", force ratio "<<result.final_force_ratio
+                    <<", stages "<<result.stages.size()<<")";
+                throw std::runtime_error(message.str());
+            }
             double difference=0.0,magnitude=0.0;
             std::vector<double> new_strain(strain_guess.size());
             for(std::size_t zi=0;zi<new_strain.size();++zi){
@@ -1719,9 +1730,14 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 magnitude=std::max(magnitude,std::abs(new_strain[zi]));
             }
             last_difference=difference;last_magnitude=magnitude;
-            if(std::getenv("ROCK_TRACE_COUPLING"))
+            if(std::getenv("ROCK_TRACE_COUPLING")){
+                std::size_t worst=0;
+                for(std::size_t zi=0;zi<new_strain.size();++zi)
+                    if(std::abs(new_strain[zi]-strain_guess[zi])>std::abs(new_strain[worst]-strain_guess[worst]))worst=zi;
                 std::cerr<<"coupling t="<<time+dt<<" attempt="<<attempt<<" it="<<iteration
-                    <<" relax="<<relaxation<<" diff="<<difference<<" mag="<<magnitude<<'\n';
+                    <<" relax="<<current_relaxation<<" diff="<<difference<<" mag="<<magnitude
+                    <<" worst_zone="<<worst<<" signed="<<new_strain[worst]-strain_guess[worst]<<'\n';
+            }
             double pressure_scale=1.0;
             for(std::size_t node=0;node<fluid.nodal_pore_pressure_pa.size();++node)
                 pressure_scale=std::max({pressure_scale,
@@ -1789,30 +1805,9 @@ RockResult solve_coupled_saturated_seepage_mechanics(
             // Near steady state the pressure scale can remain large while the
             // current step's flow and strain increments are tiny. Require the
             // accepted mechanical state to satisfy the same mass tolerance.
-            // Perfectly plastic cells have a vanishing tangent, so the explicit
-            // equilibrium has a strain noise floor (~1e-5 of the strain) that can sit
-            // above the nominal tolerance. For Mohr-Coulomb only, a stalled iteration
-            // is accepted when the error is within 100x the nominal tolerance
-            // (relative mass error 1e-5 for the default 1e-7); this is reported.
-            const double excess=std::max(
-                pressure_mismatch/(config.coupling_relative_tolerance*pressure_scale),
-                std::max(0.0,actual_mass_residual-mass_roundoff)/
-                    (config.coupling_relative_tolerance*actual_mass_scale));
-            excess_history.push_back(excess);
-            bool plastic_floor=false;
-            if(model.config.material.type==MaterialType::MohrCoulomb&&
-               modulus_mismatch<=config.coupling_relative_tolerance&&
-               excess<=100.0&&excess_history.size()>=25){
-                const double recent=*std::min_element(excess_history.end()-15,excess_history.end());
-                const double earlier=*std::min_element(excess_history.begin(),excess_history.end()-15);
-                plastic_floor=recent>=0.5*earlier;
-            }
-            if(plastic_floor)acceptance_notes.push_back(
-                "BIDIRECTIONAL_BIOT_PLASTIC_NOISE_FLOOR_ACCEPTED at t="+std::to_string(time+dt)+
-                " s, error/tolerance="+std::to_string(excess));
-            if((pressure_mismatch<=config.coupling_relative_tolerance*pressure_scale &&
+            if(pressure_mismatch<=config.coupling_relative_tolerance*pressure_scale &&
                actual_mass_residual<=config.coupling_relative_tolerance*actual_mass_scale+mass_roundoff &&
-               modulus_mismatch<=config.coupling_relative_tolerance)||plastic_floor){
+               modulus_mismatch<=config.coupling_relative_tolerance){
                 model=std::move(mechanical_model);
                 previous_result=std::move(result);
                 auto snapshot=fluid.history.back();
@@ -1834,8 +1829,28 @@ RockResult solve_coupled_saturated_seepage_mechanics(
                 accepted=true;
                 break;
             }
+            // Elastic-stiffness relaxation is far too large once cells yield (tangent
+            // much softer than the elastic modulus), so Mohr-Coulomb adapts the factor
+            // with Aitken's scalar secant rule. Elastic/SMRM paths keep the fixed factor.
+            std::vector<double> residual_now;
+            if(adaptive_relaxation){
+                residual_now.resize(strain_guess.size());
+                for(std::size_t zi=0;zi<strain_guess.size();++zi)
+                    residual_now[zi]=new_strain[zi]-strain_guess[zi];
+                if(!previous_residual.empty()){
+                    double numerator=0.0,denominator=0.0;
+                    for(std::size_t zi=0;zi<residual_now.size();++zi){
+                        const double change=residual_now[zi]-previous_residual[zi];
+                        numerator+=previous_residual[zi]*change;
+                        denominator+=change*change;
+                    }
+                    if(denominator>0.0)
+                        current_relaxation=std::clamp(-current_relaxation*numerator/denominator,1.0e-4,1.0);
+                }
+            }
             for(std::size_t zi=0;zi<strain_guess.size();++zi)
-                strain_guess[zi]+=relaxation*(new_strain[zi]-strain_guess[zi]);
+                strain_guess[zi]+=current_relaxation*(new_strain[zi]-strain_guess[zi]);
+            if(adaptive_relaxation)previous_residual=std::move(residual_now);
             if(config.evolving_porosity_storage)storage_guess=updated_storage;
         }
         }catch(const std::runtime_error&){
@@ -1865,13 +1880,12 @@ RockResult solve_coupled_saturated_seepage_mechanics(
         return previous_result;
     }
     model.hydraulic.history=std::move(history);
-    for(auto& note:acceptance_notes)previous_result.warnings.push_back(std::move(note));
     previous_result.warnings.push_back(config.evolving_porosity_storage?
         "BIDIRECTIONAL_BIOT_INCOMPRESSIBLE_GRAINS_EVOLVING_STORAGE":
         model.config.material.type==MaterialType::SMRM?
             "BIDIRECTIONAL_BIOT_SMRM_LAGGED_PERMEABILITY_FIXED_STORAGE":
         model.config.material.type==MaterialType::MohrCoulomb?
-            "BIDIRECTIONAL_BIOT_MOHR_COULOMB_EXPLICIT_PLASTIC_RELAXATION":
+            "BIDIRECTIONAL_BIOT_MOHR_COULOMB_STEP_RETURN_MAPPING":
             "BIDIRECTIONAL_BIOT_ELASTIC_EACH_STEP");
     return previous_result;
 }
