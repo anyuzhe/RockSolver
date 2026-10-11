@@ -1201,7 +1201,9 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                 ((n > 800 && std::getenv("ROCK_IMPLICIT_DENSE") == nullptr) || std::getenv("ROCK_IMPLICIT_SPARSE") != nullptr);
             static thread_local PredictorCache cache;
             static thread_local SparsePredictorCache scache;
-            if (jointed_model) { cache.valid = false; scache.valid = false; }
+            // The Mohr-Coulomb chord operator is the elastic stiffness (state independent), so it
+            // can be reused across calls; the jointed operator depends on the joint state.
+            if (jointed_model && step_starts.empty()) { cache.valid = false; scache.valid = false; }
             bool operator_ok = false;
             std::function<void(std::vector<double>&, const std::vector<double>&, double)> solve_step;
             double solve_seconds = 0.0;
@@ -1629,7 +1631,84 @@ StageResult equilibrate(RockModel& model, const std::string& name,
             if (operator_ok) {
                 std::vector<double> f = f0, delta(n);
                 double r_best = r0;
-                for (int newton = 0; newton < (step_starts.empty() ? 4 : 40); ++newton) {
+                if (!step_starts.empty()) {
+                    // Mohr-Coulomb step-from-start: the elastic chord alone contracts too slowly
+                    // once cells yield, so accelerate it with Anderson mixing (type II, depth 6).
+                    const int depth = 10, max_iterations = 3000;
+                    std::vector<double> x(n, 0.0), x_best(n, 0.0), step(n), x_prev, step_prev;
+                    std::vector<std::vector<double>> delta_x, delta_step;
+                    int best_iteration = 0;
+                    for (int iteration = 0; iteration < max_iterations; ++iteration) {
+                        const auto solve_t0 = std::chrono::steady_clock::now();
+                        solve_step(step, f, iteration == 0 ? 1.0e-9 : 1.0e-6);
+                        solve_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
+                        if (iteration > 0) {
+                            std::vector<double> dx(n), ds(n);
+                            for (std::size_t k = 0; k < n; ++k) { dx[k] = x[k] - x_prev[k]; ds[k] = step[k] - step_prev[k]; }
+                            delta_x.push_back(std::move(dx)); delta_step.push_back(std::move(ds));
+                            if (static_cast<int>(delta_x.size()) > depth) { delta_x.erase(delta_x.begin()); delta_step.erase(delta_step.begin()); }
+                        }
+                        x_prev = x; step_prev = step;
+                        std::vector<double> x_new(n);
+                        for (std::size_t k = 0; k < n; ++k) x_new[k] = x[k] + step[k];
+                        const std::size_t m = delta_step.size();
+                        if (m > 0) {
+                            // min || step - dS * gamma ||  (normal equations with a small ridge)
+                            std::vector<double> a(m * m), b(m);
+                            for (std::size_t i = 0; i < m; ++i) {
+                                for (std::size_t j = 0; j < m; ++j) {
+                                    double dot = 0.0;
+                                    for (std::size_t k = 0; k < n; ++k) dot += delta_step[i][k] * delta_step[j][k];
+                                    a[i * m + j] = dot;
+                                }
+                                double dot = 0.0;
+                                for (std::size_t k = 0; k < n; ++k) dot += delta_step[i][k] * step[k];
+                                b[i] = dot;
+                                a[i * m + i] *= 1.0 + 1.0e-10;
+                                a[i * m + i] += 1.0e-300;
+                            }
+                            bool ok = true;
+                            for (std::size_t c = 0; c < m && ok; ++c) {
+                                std::size_t piv = c;
+                                for (std::size_t r = c + 1; r < m; ++r) if (std::abs(a[r * m + c]) > std::abs(a[piv * m + c])) piv = r;
+                                if (!(std::abs(a[piv * m + c]) > 1.0e-300)) { ok = false; break; }
+                                if (piv != c) { for (std::size_t q = 0; q < m; ++q) std::swap(a[c * m + q], a[piv * m + q]); std::swap(b[c], b[piv]); }
+                                for (std::size_t r = c + 1; r < m; ++r) {
+                                    const double factor = a[r * m + c] / a[c * m + c];
+                                    for (std::size_t q = c; q < m; ++q) a[r * m + q] -= factor * a[c * m + q];
+                                    b[r] -= factor * b[c];
+                                }
+                            }
+                            if (ok) {
+                                std::vector<double> gamma(m);
+                                for (std::size_t c = m; c-- > 0;) {
+                                    double value = b[c];
+                                    for (std::size_t q = c + 1; q < m; ++q) value -= a[c * m + q] * gamma[q];
+                                    gamma[c] = value / a[c * m + c];
+                                }
+                                for (std::size_t j = 0; j < m; ++j)
+                                    for (std::size_t k = 0; k < n; ++k) x_new[k] -= gamma[j] * (delta_x[j][k] + delta_step[j][k]);
+                            }
+                        }
+                        for (std::size_t k = 0; k < n; ++k) { shift(k, x_new[k] - x[k]); x[k] = x_new[k]; }
+                        eval_forces();
+                        gather(f);
+                        const double r = residual_norm(f);
+                        if (!std::isfinite(r) || r > 1.0e3 * r0) break;
+                        if (r < r_best) { r_best = r; x_best = x; improved = true; best_iteration = iteration; }
+                        if (iteration - best_iteration > 150) break;   // stagnated (nonsmooth plateau)
+                        double node_sum = 0.0, reference_sum = 0.0;
+                        for (const Node& node : model.nodes) {
+                            if (node.mass_kg <= 0.0) continue;
+                            node_sum += norm(node.force);
+                            reference_sum += node.force_reference;
+                        }
+                        if (node_sum / std::max(reference_sum, 1.0) <= 0.01 * model.config.solver.convergence_tolerance) break;
+                    }
+                    for (std::size_t k = 0; k < n; ++k) { shift(k, x_best[k] - x[k]); }
+                    if (improved) { eval_forces(); gather(f); }
+                } else
+                for (int newton = 0; newton < 4; ++newton) {
                     const auto solve_t0 = std::chrono::steady_clock::now();
                     solve_step(delta, f, newton == 0 ? 1.0e-9 : 1.0e-5);
                     solve_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
