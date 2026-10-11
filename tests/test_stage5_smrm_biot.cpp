@@ -554,7 +554,7 @@ int main() {
     // plastic code path must reproduce the elastic Terzaghi column.
     {
         const int layers=6;
-        const auto column=[&](bool mohr_coulomb,double cohesion,double friction,double tension,double duration,double step){
+        const auto column=[&](bool mohr_coulomb,double cohesion,double friction,double tension,double duration,double step,bool with_cable=false){
             std::string mesh="*NODE\n";
             const auto id=[&](int x,int y,int z){return 1+x+2*(y+2*z);};
             for(int z=0;z<=layers;++z)for(int y=0;y<=1;++y)for(int x=0;x<=1;++x)
@@ -589,6 +589,14 @@ int main() {
             config.seepage.conductivity_m_s={{{1e-10,1e-10,1e-10,0,0,0}}};
             config.seepage.specific_storage_1_m={1.0};
             config.seepage.duration_s=duration;config.seepage.time_step_s=step;
+            if(with_cable){
+                rocksolver::CableConfig cable;
+                cable.id=1;cable.after_initial=false;cable.young=200e9;cable.area=0.001;
+                cable.yield_tension=500e3;cable.yield_compression=500e3;cable.grout_stiffness=2e6;
+                cable.grout_cohesion=100e3;cable.grout_friction=30.0;cable.perimeter=0.4;
+                cable.points={{0.5,0.5,0.5},{0.5,0.5,19.5}};
+                config.cables.push_back(cable);
+            }
             config.seepage.boundaries={
                 {.name="drained top",.kind=rocksolver::HydraulicBoundaryKind::PorePressure,
                  .selector=rocksolver::HydraulicBoundarySelector::ZMax,.value=0.0},
@@ -671,6 +679,28 @@ int main() {
             assert(max_displacement>0.0&&max_difference<1.0e-9*max_displacement);
             assert(softened.zones.front().material_override&&
                    softened.zones.front().material_override->elastic_modulus_pa==1.0e8);
+            // Cables are hydraulically transparent: the host pore pressure reaches the grout
+            // confinement. One-way transient and two-way Biot both run with a cable.
+            {
+                auto cabled_one_way=column(false,1.0e12,30.0,1.0e20,0.15,0.05,true);
+                cabled_one_way.config.seepage.bidirectional_coupling=false;
+                cabled_one_way.config.seepage.mechanics_each_step=true;
+                auto no_confinement=cabled_one_way;
+                no_confinement.cable_effective_confinement=false;
+                assert(rocksolver::solve_transient_seepage_mechanics(cabled_one_way).converged);
+                assert(rocksolver::solve_transient_seepage_mechanics(no_confinement).converged);
+                double confinement_difference=0.0;
+                for(std::size_t i=0;i<cabled_one_way.cables.front().nodes.size();++i)
+                    confinement_difference=std::max(confinement_difference,std::abs(
+                        cabled_one_way.cables.front().nodes[i].confinement-
+                        no_confinement.cables.front().nodes[i].confinement));
+                assert(confinement_difference>1.0e3);   // pore pressure (~8e4 Pa) enters the grout law
+                auto cabled_two_way=column(false,1.0e12,30.0,1.0e20,0.15,0.05,true);
+                const auto two_way_result=rocksolver::solve_transient_seepage_mechanics(cabled_two_way);
+                assert(two_way_result.converged);
+                for(const auto& snapshot:cabled_two_way.hydraulic.history)
+                    assert(std::abs(snapshot.relative_mass_balance_error)<1.0e-6);
+            }
             // Direct application: half wet -> half way; irreversible keeps the peak.
             std::vector<double> peak;
             std::vector<double> saturation(softened.zones.size(),0.5);
@@ -701,5 +731,88 @@ int main() {
             const double f=n_phi*stress[0]-stress[2]-2.0*3500.0*std::sqrt(n_phi);
             assert(std::abs(f)<1.0);
         }
+    }
+
+    // Interfaces are hydraulically transparent: pore pressure is continuous across the
+    // split plane, the steady head field equals the interface-free one, and one-way and
+    // two-way transient runs work with an interface.
+    {
+        const std::string mesh=R"INP(*NODE
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,0,0,1
+6,1,0,1
+7,1,1,1
+8,0,1,1
+9,2,0,0
+10,2,1,0
+11,2,0,1
+12,2,1,1
+13,3,0,0
+14,3,1,0
+15,3,0,1
+16,3,1,1
+*ELEMENT,TYPE=C3D8,ELSET=HOST_LEFT
+1,1,2,3,4,5,6,7,8
+*ELEMENT,TYPE=C3D8,ELSET=SLOPE_BAND_001
+2,2,9,10,3,6,11,12,7
+*ELEMENT,TYPE=C3D8,ELSET=HOST_RIGHT
+3,9,13,14,10,11,15,16,12
+)INP";
+        const auto make=[&](bool with_interface,bool transient,bool two_way){
+            rocksolver::ModelConfig config;
+            config.scenario=rocksolver::Scenario::Slope;
+            config.material.type=rocksolver::MaterialType::Elastic;
+            config.material.elastic_modulus_pa=1.0e8;config.material.poisson_ratio=0.25;
+            config.material.density_kg_m3=2000.0;
+            config.region_materials.push_back({"SLOPE_BAND_001",config.material});
+            config.gravity_m_s2=9.81;
+            config.initial_stress_x_pa=0.0;config.initial_stress_y_pa=0.0;config.initial_stress_z_pa=0.0;
+            config.solver.max_cycles=50000;config.solver.convergence_tolerance=1.0e-8;
+            if(with_interface){
+                config.interfaces.push_back(rocksolver::InterfaceConfig{.name="joint",.source_group="SLOPE_BAND_001",
+                    .moving_side_hint={-1,0,0}});
+                config.interfaces[0].normal_stiffness_pa_m=1.0e10;config.interfaces[0].shear_stiffness_pa_m=1.0e10;
+                config.interfaces[0].friction_deg=30.0;
+            }
+            auto& seepage=config.seepage;
+            seepage.enabled=true;seepage.fluid_density_kg_m3=1000.0;
+            seepage.conductivity_m_s={{{1e-4,1e-4,1e-4,0,0,0}},{{1e-4,1e-4,1e-4,0,0,0}}};
+            seepage.specific_storage_1_m={1e-4,1e-4};
+            seepage.max_iterations=5000;seepage.relative_tolerance=1.0e-13;
+            seepage.boundaries={
+                {.name="in",.kind=rocksolver::HydraulicBoundaryKind::Head,
+                 .selector=rocksolver::HydraulicBoundarySelector::XMin,.value=10.0},
+                {.name="out",.kind=rocksolver::HydraulicBoundaryKind::Head,
+                 .selector=rocksolver::HydraulicBoundarySelector::XMax,.value=0.0}};
+            if(transient){
+                seepage.transient=true;seepage.solve_mechanics=true;seepage.mechanics_each_step=true;
+                seepage.duration_s=2.0;seepage.time_step_s=1.0;seepage.initial_head_m=0.0;
+                if(two_way){
+                    seepage.bidirectional_coupling=true;seepage.biot_modulus_pa=1.0e8;
+                    seepage.coupling_relative_tolerance=1.0e-6;
+                }
+            }
+            return rocksolver::import_abaqus_c3d4_text(mesh,config);
+        };
+        auto plain=make(false,false,false);
+        auto split=make(true,false,false);
+        assert(split.interfaces.size()==1&&split.nodes.size()>plain.nodes.size());
+        const auto plain_state=rocksolver::solve_steady_seepage(plain);
+        const auto split_state=rocksolver::solve_steady_seepage(split);
+        assert(plain_state.converged&&split_state.converged);
+        for(std::size_t i=0;i<plain.nodes.size();++i)   // original node numbering is preserved
+            assert(std::abs(plain_state.head_m[i]-split_state.head_m[i])<1.0e-5);
+        for(const auto& facet:split.interfaces[0].facets)
+            for(std::size_t k=0;k<facet.master_nodes.size();++k)
+                assert(std::abs(split_state.head_m[facet.master_nodes[k]]-split_state.head_m[facet.slave_nodes[k]])<1.0e-5);
+        assert(split_state.relative_mass_balance_error<1.0e-6);
+        // One-way and two-way transient runs with the interface.
+        auto one_way=make(true,true,false);
+        assert(rocksolver::solve_transient_seepage_mechanics(one_way).converged);
+        auto two_way=make(true,true,true);
+        assert(rocksolver::solve_transient_seepage_mechanics(two_way).converged);
     }
 }

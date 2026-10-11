@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <set>
 #include <numeric>
 #include <sstream>
 #include <iomanip>
@@ -261,6 +262,30 @@ bool selected(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& 
     return false;
 }
 
+// Interfaces split nodes into a master and a slave copy. They are hydraulically
+// transparent (as in FLAC3D): the two copies are tied to the same head, and the faces
+// that lie on the split plane are not exterior boundaries.
+struct InterfaceHydraulics {
+    std::vector<std::pair<std::size_t,std::size_t>> ties;   // (slave, master)
+    std::vector<char> on_split_plane;                        // per node
+};
+
+InterfaceHydraulics interface_hydraulics(const RockModel& model){
+    InterfaceHydraulics result;
+    result.on_split_plane.assign(model.nodes.size(),0);
+    std::set<std::pair<std::size_t,std::size_t>> unique;
+    for(const auto& interface:model.interfaces)
+        for(const auto& facet:interface.facets)
+            for(std::size_t i=0;i<facet.master_nodes.size()&&i<facet.slave_nodes.size();++i){
+                const auto master=facet.master_nodes[i],slave=facet.slave_nodes[i];
+                if(master==slave)continue;
+                unique.emplace(slave,master);
+                result.on_split_plane[master]=1;result.on_split_plane[slave]=1;
+            }
+    result.ties.assign(unique.begin(),unique.end());
+    return result;
+}
+
 struct BoundaryFace {std::vector<std::size_t> nodes;std::size_t owner_zone{};Vec3 normal;double area{};};
 
 std::vector<BoundaryFace> boundary_faces(const RockModel& model) {
@@ -277,7 +302,10 @@ std::vector<BoundaryFace> boundary_faces(const RockModel& model) {
         }
     }
     std::vector<BoundaryFace> result;
+    const auto split=interface_hydraulics(model);
     for(const auto& [key,candidate]:faces)if(candidate.count==1){
+        if(!split.ties.empty()&&split.on_split_plane[candidate.nodes[0]]&&
+           split.on_split_plane[candidate.nodes[1]]&&split.on_split_plane[candidate.nodes[2]])continue;
         const Vec3 a=model.nodes[candidate.nodes[0]].position;
         const Vec3 b=model.nodes[candidate.nodes[1]].position;
         const Vec3 c=model.nodes[candidate.nodes[2]].position;
@@ -299,6 +327,25 @@ std::vector<BoundaryFace> boundary_faces(const RockModel& model) {
 }
 
 using SparseRows=std::vector<std::unordered_map<std::size_t,double>>;
+
+// Penalty tie of the master/slave copies of every interface node (heads stay equal to
+// about 1e-7 of the local head scale). Symmetric positive definite, so CG still applies.
+void add_interface_ties(const RockModel& model,SparseRows& rows){
+    if(model.interfaces.empty())return;
+    const auto split=interface_hydraulics(model);
+    if(split.ties.empty())return;
+    double largest=0.0;
+    for(std::size_t i=0;i<rows.size();++i){
+        const auto diagonal=rows[i].find(i);
+        if(diagonal!=rows[i].end())largest=std::max(largest,std::abs(diagonal->second));
+    }
+    if(!(largest>0.0))return;
+    const double penalty=1.0e7*largest;
+    for(const auto& [slave,master]:split.ties){
+        rows[slave][slave]+=penalty;rows[master][master]+=penalty;
+        rows[slave][master]-=penalty;rows[master][slave]-=penalty;
+    }
+}
 
 std::vector<double> multiply(const SparseRows& rows,const std::vector<double>& x) {
     std::vector<double> value(rows.size(),0.0);
@@ -440,6 +487,7 @@ HydraulicState solve_steady_seepage(RockModel& model) {
             matrix[zone.nodes[i]][zone.nodes[j]]+=weight*dot3(geometry.gradient[i],multiply(tensor,geometry.gradient[j]));
     }
 
+    add_interface_ties(model,matrix);
     const auto box=bounds(model);
     const auto faces=boundary_faces(model);
     std::map<std::size_t,double> prescribed;
@@ -966,6 +1014,7 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
                         (i==j?2.0:1.0)/20.0;
                 }
             }
+            add_interface_ties(model,conductivity);
             SparseRows matrix=conductivity;
             std::vector<double> rhs(model.nodes.size(),0.0);
             std::vector<double> rainfall_capacity(model.nodes.size(),0.0);
@@ -1190,6 +1239,7 @@ HydraulicState solve_transient_saturated_impl(
         }
     }
 
+    add_interface_ties(model,conductivity);
     const auto box=bounds(model);
     const auto faces=boundary_faces(model);
     const auto prescribed_at=[&](double time_s,std::vector<double>* load){
@@ -1516,9 +1566,10 @@ RockResult solve_coupled_saturated_seepage_mechanics(
     if((model.config.material.type!=MaterialType::Elastic&&
         model.config.material.type!=MaterialType::MohrCoulomb&&
         model.config.material.type!=MaterialType::SMRM)||
-       !model.config.region_materials.empty()||!model.cables.empty()||
-       !model.interfaces.empty()||model.config.solver.large_strain)
-        throw std::invalid_argument("bidirectional solver supports small-strain homogeneous elastic, Mohr-Coulomb or SMRM continuum only");
+       std::any_of(model.zones.begin(),model.zones.end(),
+           [](const Zone& zone){return zone.material_index!=0;})||
+       model.config.solver.large_strain)
+        throw std::invalid_argument("bidirectional solver supports small-strain homogeneous elastic, Mohr-Coulomb or SMRM continuum (cables and interfaces are hydraulically transparent) only");
     if(config.evolving_porosity_storage&&
        (std::abs(config.biot_coefficient-1.0)>1.0e-12||
         !std::isfinite(config.initial_porosity)||
