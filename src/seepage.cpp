@@ -535,6 +535,10 @@ HydraulicState solve_steady_seepage(RockModel& model) {
     }
     if(prescribed.empty())throw std::invalid_argument("steady seepage requires at least one head, pore-pressure, or drain boundary");
 
+    // Keep the unmodified finite-element equations: boundary discharge is recovered from
+    // them (conservative nodal reactions), not from elementwise-constant Darcy velocities.
+    const SparseRows unmodified_matrix=matrix;
+    const std::vector<double> boundary_load=rhs;
     // Eliminate prescribed heads while preserving symmetry and positive definiteness.
     for(std::size_t row=0;row<matrix.size();++row){
         if(const auto fixed=prescribed.find(row);fixed!=prescribed.end())continue;
@@ -572,9 +576,26 @@ HydraulicState solve_steady_seepage(RockModel& model) {
         state.zone_head_m[zi]=average;
         state.zone_darcy_velocity_m_s[zi]=scale(multiply(zone_tensor(derived.conductivity,zi),gradient),-1.0);
     }
-    for(const auto& face:faces){
-        const double outward=dot3(state.zone_darcy_velocity_m_s[face.owner_zone],face.normal)*face.area;
+    // Boundary discharge from the unmodified equations. A Tet4 gradient is only elementwise
+    // constant, so integrating Darcy velocity over exterior faces is not conservative (it also
+    // counts spurious flux on no-flow faces). A Neumann load has rhs = -q_out; at a
+    // prescribed-head node the reaction is K h - rhs, hence q_out = -reaction.
+    state.inflow_m3_s=0.0;state.outflow_m3_s=0.0;
+    state.nodal_boundary_outward_flux_m3_s.assign(head.size(),0.0);
+    const auto add_outward=[&](double outward){
         if(outward>=0.0)state.outflow_m3_s+=outward;else state.inflow_m3_s-=outward;
+    };
+    const auto conductivity_head=multiply(unmodified_matrix,head);
+    for(std::size_t i=0;i<boundary_load.size();++i){
+        if(prescribed.find(i)!=prescribed.end())continue;
+        state.nodal_boundary_outward_flux_m3_s[i]=-boundary_load[i];
+        add_outward(-boundary_load[i]);
+    }
+    for(const auto& [node,value]:prescribed){
+        (void)value;
+        const double reaction=conductivity_head[node]-boundary_load[node];
+        state.nodal_boundary_outward_flux_m3_s[node]=-reaction;
+        add_outward(-reaction);
     }
     state.net_outflow_m3_s=state.outflow_m3_s-state.inflow_m3_s;
     state.relative_mass_balance_error=std::abs(state.net_outflow_m3_s)/

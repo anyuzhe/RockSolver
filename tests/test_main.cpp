@@ -985,6 +985,45 @@ int main() {
     assert(std::abs(flux.outflow_m3_s-1e-6)<1e-14);
     assert(flux.relative_mass_balance_error<1e-10);
 
+    // Irregular (perturbed) tetrahedral mesh with a full anisotropic tensor: the recovered boundary
+    // discharge (nodal reactions of the unmodified equations) must balance to solver precision. The old
+    // elementwise-Darcy-velocity face integral is not conservative on such a mesh.
+    {
+        const int cells=4;const double spacing=1.0;
+        std::ostringstream irregular;irregular<<"*NODE\n";
+        unsigned state_seed=12345u;
+        const auto jitter=[&]{state_seed=state_seed*1664525u+1013904223u;return (static_cast<double>(state_seed>>8)/16777216.0-0.5)*0.24*spacing;};
+        const auto node_id=[&](int i,int j,int k){return 1+i+(cells+1)*(j+(cells+1)*k);};
+        for(int k=0;k<=cells;++k)for(int j=0;j<=cells;++j)for(int i=0;i<=cells;++i){
+            const bool interior=i>0&&i<cells&&j>0&&j<cells&&k>0&&k<cells;
+            irregular<<node_id(i,j,k)<<','<<i*spacing+(interior?jitter():0.0)<<','<<j*spacing+(interior?jitter():0.0)<<','<<k*spacing+(interior?jitter():0.0)<<'\n';
+        }
+        irregular<<"*ELEMENT,TYPE=C3D4,ELSET=HOST\n";
+        const int kuhn[6][4]={{0,1,3,7},{0,1,5,7},{0,2,3,7},{0,2,6,7},{0,4,5,7},{0,4,6,7}};
+        int element=0;
+        for(int k=0;k<cells;++k)for(int j=0;j<cells;++j)for(int i=0;i<cells;++i)for(const auto& tet:kuhn){
+            irregular<<++element;
+            for(const int corner:tet)irregular<<','<<node_id(i+(corner&1),j+((corner>>1)&1),k+((corner>>2)&1));
+            irregular<<'\n';
+        }
+        auto irregular_config=seepage_config;
+        irregular_config.seepage.conductivity_m_s={{{2e-6,1e-6,5e-7,2e-7,0,1e-7}}};
+        irregular_config.seepage.boundaries={
+            {.name="upstream",.kind=rocksolver::HydraulicBoundaryKind::Head,
+             .selector=rocksolver::HydraulicBoundarySelector::XMin,.value=1.0},
+            {.name="downstream",.kind=rocksolver::HydraulicBoundaryKind::Head,
+             .selector=rocksolver::HydraulicBoundarySelector::XMax,.value=0.0},
+        };
+        auto irregular_model=rocksolver::import_abaqus_c3d4_text(irregular.str(),irregular_config);
+        const auto irregular_state=rocksolver::solve_steady_seepage(irregular_model);
+        assert(irregular_state.converged);
+        assert(irregular_state.inflow_m3_s>0.0);
+        assert(irregular_state.relative_mass_balance_error<1e-9);
+        double nodal_sum=0.0;
+        for(const double flux_value:irregular_state.nodal_boundary_outward_flux_m3_s)nodal_sum+=flux_value;
+        assert(std::abs(nodal_sum)<1e-9*irregular_state.inflow_m3_s);
+    }
+
     auto invalid_tensor_config=seepage_config;
     invalid_tensor_config.seepage.conductivity_m_s={{{1e-6,1e-6,-1e-6,0,0,0}}};
     auto invalid_tensor_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,invalid_tensor_config);
