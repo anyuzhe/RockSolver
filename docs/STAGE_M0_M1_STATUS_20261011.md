@@ -103,8 +103,21 @@ FLAC 塑性增量：dt=0.15：−1.603e-6 / 1968 Pa；dt=0.075：−1.576e-6 / 1
 - 隐式预测器对大三维强屈服的加速（半光滑牛顿 / Anderson 加速）：未做。
 - 预先存在的失败：`rocksolver_tests` 的 `test_main.cpp:1422`（降雨非饱和饱和度断言）在我没改动的版本上同样失败，与本次无关，未处理。
 
+### 2.6 M2 / M3 对 FLAC 的同网格对照（2026-10-12，你说“都做吧”）
+这三项都是**一维 Terzaghi 或一维重力柱级别**的证据，不是边坡级别的验证。
+**(a) M2 湿润软化：实现一致性。** FLAC 没有内置软化，我用 FISH 按同一规则逐单元重设 E、c、φ、σt（ν 不变、应力保持）。算例：1×1×20 m 重力柱，MC，干态 E=100 MPa、c=50 kPa、φ=35°，湿态 20 MPa、10 kPa、15°，给定 S(z)=0.2+0.8(1−z/20)，线性与指数（b=3）两种 f(S)。结果：Rock 与 FLAC 的竖向位移最大相对差 0.21%（线性）/0.03%（指数）；逐单元参数（E、c、φ）相差 4e-8 量级（只是浮点），即规则实现一致。它**证明的是“Rock 按这条规则算出的结果与 FLAC 按同一规则算出的一致”，不证明这条规则符合你的岩石**；也没有双向 Biot + 软化的 FLAC 对照。
+**(b) M3 锚索 + 水（一维 Terzaghi 柱，轴向锚索，注浆体围压取宿主孔压）。** FLAC 在 t0 之后创建锚索（等价于 Rock 的 reference=t0）。注浆体有效围压随孔压的变化 Rock 与 FLAC 一致到 0.2% 以内；锚索轴力是小量，绝对差约 1 N（量级对比时只能说“同量级一致”，不能给相对误差）。**限制：** (i) 带锚索的模型不能用隐式预测器，走慢速显式路径；(ii) 锚索节点 ≥10 个的 Terzaghi 柱 Rock 初始平衡失败（2–5 段正常），原因未查清；(iii) 只做了一维，没有边坡锚固算例对 FLAC。
+**(c) M3 Interface + 水。** 先确认 FLAC 行为：三单元杆，中间带 `separate` interface，两端定孔压：interface 两侧孔压相同、剖面线性（10000→6666.7→3333.3→0），**FLAC 的 interface 对渗流完全透明**，与 Rock 的默认“透明”一致。再做瞬态同网格对照（Terzaghi 柱，t=0.25 s，dt=0.0125，interface 放在孔压前沿所在的 z=18 m，同时做了无 interface 的基线）：
+| 比较 | 孔压最大差 | 备注 |
+|---|---:|---|
+| Rock 有/无 interface | 1e-3 Pa（量级 2.9e4 Pa 超静孔压） | 透明 |
+| FLAC 有/无 interface | 0.016 Pa | 透明 |
+| Rock − FLAC（有 interface） | 163 Pa（0.56%） | 与无 interface 基线**完全相同**（163 Pa），即差异来自一维固结本身（dt=0.0125 的时间离散），interface 没有增加 |
+| 顶面 Δuz（t0→t1） | Rock 1.1182e-5、FLAC 1.1325e-5 | 有/无 interface 两边各自不变 |
+**一个不一致之处（不是水力的）：** FLAC 的 interface 在加载前创建，加载时按 kn 压缩（σ/kn=1e5/2e9=5e-5 m），所以 FLAC 的 uz 在 interface 上有 5e-5 m 的初始跳变；Rock 的初始位移场是整体预置的，interface 两侧初始不压缩，所以只比较**增量**（上表最后一行）。这是初始化约定的差别，不是求解误差。**限制：** 带 interface 的双向 Biot 走显式路径，慢约 400 倍（20 步 10 s，对无 interface 的 0.03 s）；隔水/导水（Sealed/Leaky）没有 FLAC 对照——FLAC 的 interface 没有对应功能，只有 Rock 的解析算例（原生测试）；interface 水力模式未写入检查点（水力重启本身未实现）。
+
 ## 3. M2 定义研究
 见 `M2_WETTING_SOFTENING_DEFINITIONS_20261011.md`：给出四个问题的建议默认（S 连续插值、默认不可逆、E/c/φ/σt/UCS 参与、泊松比不变、应力保持后重新平衡）及文献依据。数值范围来自检索摘要，未逐篇核对原文。
 
 ## 4. 产物
-`m1_mc_biot_20261011/`：FLAC 剖面（`flac_*_t1_nodes.csv`，均逐块 SHA 核对）、Rock 剖面（`tm_*.csv`）、探针 `terz_mc.cpp`、比较脚本 `cmp.py`、0.1 的 `j*.out/json`。601 上新增（只新增）：`MCT_{A,B,C,D4k,D4kh,E5,E5h,F35,F35h,G15,G075}.dat` 及输出、`launch_MCT_*.py`、`sum_MCT_20261011.py`。
+`m1_mc_biot_20261011/`（M2/M3 对照的文件另见 `m2_m3_flac_20261012/`：`flac_m2_*.csv`、`rock_m2*.csv`、`rock_cable_*.csv`、`flac_ift_*.csv`、`flac_ifu_if_t1.csv`、`rock_ift*.csv`/`rock_ifu_if.csv`、探针 `m2_probe.cpp`/`terz_cable.cpp`/`terz_if.cpp`；601 上新增 `make_M2/M3C/M3IFT/M3IFU_20261012.py`、`M3IF_flow*.dat`）：FLAC 剖面（`flac_*_t1_nodes.csv`，均逐块 SHA 核对）、Rock 剖面（`tm_*.csv`）、探针 `terz_mc.cpp`、比较脚本 `cmp.py`、0.1 的 `j*.out/json`。601 上新增（只新增）：`MCT_{A,B,C,D4k,D4kh,E5,E5h,F35,F35h,G15,G075}.dat` 及输出、`launch_MCT_*.py`、`sum_MCT_20261011.py`。
