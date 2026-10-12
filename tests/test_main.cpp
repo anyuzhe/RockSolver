@@ -1416,10 +1416,20 @@ int main() {
     assert(std::abs(rainfall.rainfall_runoff_m3_s-1e-4)<1e-14);
     assert(rainfall.relative_mass_balance_error<1e-8);
     assert(rainfall.zone_saturation.size()==rainfall_model.zones.size());
-    assert(*std::max_element(rainfall.history.back().zone_saturation.begin(),
-                            rainfall.history.back().zone_saturation.end())>
-           *std::max_element(rainfall.history.front().zone_saturation.begin(),
-                            rainfall.history.front().zone_saturation.end()));
+    // Retained rainfall must raise the volume-weighted mean saturation (the maximum is not a
+    // robust measure: it sits at the wettest bottom zone, which drains slightly downward).
+    {
+        const auto mean_saturation=[&](const std::vector<double>& saturation){
+            double sum=0.0,volume=0.0;
+            for(std::size_t zi=0;zi<saturation.size();++zi){
+                const double weight=rainfall_model.zones[zi].volume_m3*rainfall_model.zones[zi].integration_weight;
+                sum+=saturation[zi]*weight;volume+=weight;
+            }
+            return sum/volume;
+        };
+        assert(mean_saturation(rainfall.history.back().zone_saturation)>
+               mean_saturation(rainfall.history.front().zone_saturation));
+    }
 
     // FLAC3D 7's separate no-capillarity law keeps p=0 below saturation one.
     // This verifies its explicit nodal water volume and rain/runoff accounting
