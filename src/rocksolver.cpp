@@ -1749,8 +1749,8 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                 // predicted state only if it did not evolve any joint slip (h) or yield
                 // state relative to the state it started from; otherwise roll back.
                 if (improved && jointed_model) {
-                    double max_dh = 0.0;
-                    std::size_t changed_zones = 0, yield_changes = 0;
+                    double max_dh = 0.0, changed_shear = 0.0, changed_strength = 0.0, changed_normal = 0.0;
+                    std::size_t changed_zones = 0, yield_changes = 0, ignored_noise_zones = 0;
                     for (std::size_t zi = 0; zi < model.zones.size(); ++zi) {
                         const Zone& now = model.zones[zi];
                         const Zone& before = zones0[zi];
@@ -1761,11 +1761,26 @@ StageResult equilibrate(RockModel& model, const std::string& name,
                             const double dh = now.smrm_history.joint_h[j] - before.smrm_history.joint_h[j];
                             if (dh > 1.0e-9) { changed = true; max_dh = std::max(max_dh, dh); }
                         }
-                        if (changed) ++changed_zones;
+                        // A flip in a stress-free zone (joint shear < 1 mPa, i.e. floating-point noise at a
+                        // free surface) carries no mechanical consequence and must not force the slow path.
+                        if (changed) {
+                            double shear_scale = 0.0;
+                            const auto& noise_check = now.smrm.get();
+                            for (std::size_t j = 0; j < noise_check.joint_shear_stress_mpa.size(); ++j)
+                                shear_scale = std::max(shear_scale, std::abs(noise_check.joint_shear_stress_mpa[j]));
+                            if (shear_scale < 1.0e-9) { ++ignored_noise_zones; changed = false; }
+                        }
+                        if (changed) {
+                            ++changed_zones;
+                            const auto& d = now.smrm.get();
+                            changed_shear = std::max(changed_shear, std::abs(d.joint_shear_stress_mpa[0]));
+                            changed_strength = std::max(changed_strength, std::abs(d.joint_shear_strength_mpa[0]));
+                            changed_normal = std::max(changed_normal, std::abs(d.joint_normal_stress_mpa[0]));
+                        }
                     }
                     if (changed_zones > 0) improved = false;
                     if (!improved && std::getenv("ROCK_IMPLICIT_PREDICTOR_LOG"))
-                        std::fprintf(stderr, "implicit predictor rejected: joint slip/yield state evolved (path dependent): zones=%zu yield_changes=%zu max_dh=%.3e\n", changed_zones, yield_changes, max_dh);
+                        std::fprintf(stderr, "implicit predictor rejected: joint slip/yield state evolved (path dependent): zones=%zu yield_changes=%zu max_dh=%.3e max_shear_mpa=%.3e max_strength_mpa=%.3e max_normal_mpa=%.3e noise_ignored=%zu\n", changed_zones, yield_changes, max_dh, changed_shear, changed_strength, changed_normal, ignored_noise_zones);
                 }
                 predictor_final = r_best;
             }
