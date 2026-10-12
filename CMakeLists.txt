@@ -49,7 +49,7 @@ if(ROCKSOLVER_BUILD_WASM)
     "-sENVIRONMENT=web,worker,node"
     "-sALLOW_MEMORY_GROWTH=1"
     "-sMAXIMUM_MEMORY=2147483648"
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_rocksolver_version','_rocksolver_run_preset','_rocksolver_run_config','_rocksolver_run_imported','_rocksolver_run_steady_seepage','_rocksolver_run_baseline','_rocksolver_run_initial_state','_rocksolver_resume','_rocksolver_water_stage','_rocksolver_reduction_trial','_rocksolver_result_ptr','_rocksolver_result_size','_rocksolver_checkpoint_ptr','_rocksolver_checkpoint_size']"
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_rocksolver_version','_rocksolver_run_preset','_rocksolver_run_config','_rocksolver_run_imported','_rocksolver_run_steady_seepage','_rocksolver_run_baseline','_rocksolver_run_initial_state','_rocksolver_resume','_rocksolver_water_stage','_rocksolver_reduction_trial','_rocksolver_result_ptr','_rocksolver_result_size','_rocksolver_checkpoint_ptr','_rocksolver_checkpoint_size','_rocksolver_heap_bytes']"
     "-sEXPORTED_RUNTIME_METHODS=['UTF8ToString','stringToUTF8','lengthBytesUTF8']"
   )
   set_target_properties(rocksolver_wasm PROPERTIES SUFFIX ".js")

@@ -643,6 +643,12 @@ EMSCRIPTEN_KEEPALIVE int rocksolver_water_stage(const char* checkpoint,
 
 EMSCRIPTEN_KEEPALIVE const char* rocksolver_result_ptr() { return last_result.c_str(); }
 
+// Current WebAssembly linear-memory size in bytes. The memory never shrinks, so after a run this
+// is the peak heap that run needed (used to report browser memory in the release notes).
+EMSCRIPTEN_KEEPALIVE double rocksolver_heap_bytes() {
+    return static_cast<double>(__builtin_wasm_memory_size(0)) * 65536.0;
+}
+
 EMSCRIPTEN_KEEPALIVE int rocksolver_result_size() {
     return static_cast<int>(last_result.size());
 }
