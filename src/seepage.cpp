@@ -1614,7 +1614,10 @@ RockResult solve_coupled_saturated_seepage_mechanics(
     if(std::getenv("ROCK_MC_INITIAL_FROM_START"))model.config.solver.mc_step_from_start=true;
     auto previous_result=solve(model,progress);
     if(!previous_result.converged)
-        throw std::runtime_error("bidirectional initial mechanical equilibrium did not converge");
+        throw std::runtime_error("bidirectional initial mechanical equilibrium did not converge after "+
+            std::to_string(previous_result.total_cycles)+" cycles (force ratio "+std::to_string(previous_result.final_force_ratio)+
+            ", max unbalanced force "+std::to_string(previous_result.final_unbalanced_force_maximum_n)+
+            " N); a convergence force ratio below about 1e-11 can lie under the floating-point noise floor of models with cables");
     // The initial solve is quasi-static: its explicit relaxation velocity is
     // not part of the accepted physical state for the transient Biot steps.
     for(auto& node:model.nodes)node.velocity=Vec3{};

@@ -169,6 +169,12 @@
 - 环境提示:macOS 更新后 CMake 缓存里的 SDK 路径(MacOSX15.5.sdk)失效,已用 -DCMAKE_OSX_SYSROOT 重配置 build 与 build/native-release;手工 c++ 编译探针需加 -isysroot。
 
 ## 35. M2/M3 对 FLAC 同网格对照与 Interface 导水模式(2026-10-12)
-- 用户说“都做吧”。(1) M2:FISH 复刻同一软化规则,一维重力柱 MC,位移相差 0.21%(线性)/0.03%(指数),参数 4e-8——证明实现一致,不证明物理。(2) M3 锚索:一维 Terzaghi,注浆体围压与 FLAC 一致 0.2%,轴力绝对差约 1 N;限制:带锚索走慢速显式路径,锚索节点 ≥10 时 Rock 初始平衡失败(未查)。(3) M3 Interface:FLAC interface 对渗流透明(已验证),Rock 默认透明与之一致;瞬态 Terzaghi(interface 在孔压前沿 z=18)有/无 interface 孔压差 Rock 1e-3 Pa、FLAC 0.016 Pa,Rock−FLAC 163 Pa(0.56%)与无 interface 基线相同。FLAC 的 interface 初始压缩 σ/kn 造成 5e-5 m 位移跳变,Rock 无(初始化约定,比较 Δuz)。
+- 用户说“都做吧”。(1) M2:FISH 复刻同一软化规则,一维重力柱 MC,位移相差 0.21%(线性)/0.03%(指数),参数 4e-8——证明实现一致,不证明物理。(2) M3 锚索:一维 Terzaghi,注浆体围压与 FLAC 一致 0.2%,轴力绝对差约 1 N;限制:带锚索走慢速显式路径。(2026-10-12 更正:探针里“锚索节点 ≥10 初始平衡失败”是收敛力比设成 1e-12 低于浮点噪声底所致,≥1e-11 时 9/20/40 节点均收敛,不是求解缺陷;失败信息现在会给出循环数/力比并提示这一点。)(3) M3 Interface:FLAC interface 对渗流透明(已验证),Rock 默认透明与之一致;瞬态 Terzaghi(interface 在孔压前沿 z=18)有/无 interface 孔压差 Rock 1e-3 Pa、FLAC 0.016 Pa,Rock−FLAC 163 Pa(0.56%)与无 interface 基线相同。FLAC 的 interface 初始压缩 σ/kn 造成 5e-5 m 位移跳变,Rock 无(初始化约定,比较 Δuz)。
 - 新增 Interface 水力模式(RockSolver a036825):透明(默认,罚函数绑定)、隔水(Sealed,不绑定)、导水(Leaky,传导 C·面积/节点数)。原生解析测试(稳态/瞬态)通过;WASM interface 记录可带 14 字段(模式 0/1/2 + 渗漏系数),前端 interface 卡片有水力模式选项。Sealed/Leaky 无 FLAC 对照;水力字段未入检查点;带 interface 的双向 Biot 慢约 400 倍(显式路径)。
 - 详见 `STAGE_M0_M1_STATUS_20261011.md` §2.6。
+
+## 36. 剩余项排查(2026-10-12)
+- 锚索 ≥10 节点失败=探针收敛力比 1e-12 低于噪声底,非缺陷(见 §35 更正);失败信息加了循环数/力比/提示。
+- 完全塑性 dt=5:耦合迭代数 200→1500 仍在 t=80 s 停滞(质量误差 2.1e-3),全塑性极限态不动点不收缩,dt 减半检验无法做;部分塑性的 dt 减半证据见状态文档 §2.4b。
+- 定压面应力伪影:节点混合平均对顶部 1/2/3 层节点局部豁免实验,最顶 2 层四面体 σxx 误差 25.3k/16.7k/16.0k Pa(基线 24.9k,全局 NOMIX 15.8k),最多降 35%,不收敛,已撤销;需事后应力恢复才有意义,未做。详见状态文档 §2.7。
+
