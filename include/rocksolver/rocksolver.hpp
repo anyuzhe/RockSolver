@@ -450,6 +450,7 @@ struct HydraulicState {
     std::vector<std::array<double, 3>> zone_joint_aperture_m;
     std::vector<std::array<double, 3>> zone_joint_normal_stress_mpa;
     std::vector<HydraulicSnapshot> history;
+    int time_step_cuts{};        // Unsaturated transient: how many times a step was halved after non-convergence.
 };
 
 struct Node {

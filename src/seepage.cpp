@@ -1,6 +1,7 @@
 #include "rocksolver/rocksolver.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -1012,10 +1013,11 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
 
     double time=0.0;
     std::size_t step_index=0;
-    while(time<config.duration_s-std::max(1.0,config.duration_s)*1.0e-14){
-        const double next_time=std::min(config.duration_s,
-            static_cast<double>(++step_index)*config.time_step_s);
-        const double dt=next_time-time;
+    // One attempt advances the state over a single (sub)step.  The caller halves the step when the Picard/linear
+    // iteration does not converge (automatic time-step cutting), so a requested step still yields one history entry.
+    double step_storage_change=0.0,step_max_mass_error=0.0;
+    int step_iterations=0;
+    const auto attempt=[&](double next_time,double dt)->bool{
         const auto old_head=head;
         std::vector<double> guess=head;
         CgResult final_cg{};
@@ -1106,6 +1108,13 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
                 norm_value+=std::pow(next[i],2);
             }
             nonlinear_residual=std::sqrt(difference/std::max(norm_value,kSmall));
+            // Picard can fall into a two-cycle at a sharp wetting front (the capacity secant and the ponding set
+            // flip between two states).  Late iterations are therefore under-relaxed; a converged fixed point is
+            // unchanged because the stopping test uses the full (undamped) update.
+            if(nonlinear>=15){
+                const double omega=nonlinear>=30?0.25:0.5;
+                for(std::size_t i=0;i<next.size();++i)next[i]=guess[i]+omega*(next[i]-guess[i]);
+            }
             guess=std::move(next);
             final_conductivity=std::move(conductivity);final_capacity=std::move(capacity);
             final_boundary_load=boundary_load;final_prescribed=prescribed;
@@ -1118,7 +1127,6 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
         }
         head=guess;
         effective_tensors=make_effective_tensors(head);
-        state.converged=state.converged&&nonlinear_converged;
         state.iterations=linear_iterations;
         state.relative_residual=std::max(final_cg.relative_residual,nonlinear_residual);
         state.time_s=next_time;
@@ -1161,9 +1169,38 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
         state.relative_mass_balance_error=std::abs(storage_change+boundary_volume)/
             std::max({std::abs(storage_change),std::abs(boundary_volume),
                       rainfall_volume,domain_volume*1.0e-14,kSmall});
-        state.history.push_back(make_snapshot(state,storage_change));
+        step_storage_change+=storage_change;
+        step_iterations+=state.iterations;
+        step_max_mass_error=std::max(step_max_mass_error,state.relative_mass_balance_error);
+        return nonlinear_converged;
+    };
+    constexpr int kMaxTimeStepCuts=6;     // a requested step may be subdivided down to dt/64
+    std::function<bool(double,double,int)> advance=[&](double from,double to,int depth)->bool{
+        const auto saved_head=head;
+        const auto saved_seepage_face=seepage_face_active;
+        const auto saved_ponded=rainfall_ponded;
+        const double saved_storage=step_storage_change,saved_error=step_max_mass_error;
+        const int saved_iterations=step_iterations;
+        if(attempt(to,to-from))return true;
+        if(depth>=kMaxTimeStepCuts)return false;   // keep the unconverged state for reporting
+        head=saved_head;seepage_face_active=saved_seepage_face;rainfall_ponded=saved_ponded;
+        step_storage_change=saved_storage;step_max_mass_error=saved_error;step_iterations=saved_iterations;
+        ++state.time_step_cuts;
+        const double middle=0.5*(from+to);
+        return advance(from,middle,depth+1)&&advance(middle,to,depth+1);
+    };
+    while(time<config.duration_s-std::max(1.0,config.duration_s)*1.0e-14){
+        const double next_time=std::min(config.duration_s,
+            static_cast<double>(++step_index)*config.time_step_s);
+        step_storage_change=0.0;step_max_mass_error=0.0;step_iterations=0;
+        const bool step_converged=advance(time,next_time,0);
+        state.converged=state.converged&&step_converged;
+        state.iterations=step_iterations;
+        state.relative_mass_balance_error=step_max_mass_error;
+        state.time_s=next_time;
+        state.history.push_back(make_snapshot(state,step_storage_change));
         time=next_time;
-        if(!nonlinear_converged)break;
+        if(!step_converged)break;
     }
     model.hydraulic=state;
     return state;
@@ -2097,6 +2134,8 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
         result.total_cycles=std::accumulate(hydraulic.history.begin(),hydraulic.history.end(),0,
             [](int sum,const HydraulicSnapshot& snapshot){return sum+snapshot.iterations;});
         result.warnings.push_back("TRANSIENT_SEEPAGE_ONLY");
+        if(hydraulic.time_step_cuts>0)
+            result.warnings.push_back("TRANSIENT_ADAPTIVE_TIME_STEP_CUTS_"+std::to_string(hydraulic.time_step_cuts));
         return result;
     }
 
@@ -2150,6 +2189,8 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
         capture_mechanics(history.back());
         model.hydraulic.history=std::move(history);
         result.warnings.push_back("TRANSIENT_MECHANICS_FINAL_TIME_ONLY");
+        if(model.hydraulic.time_step_cuts>0)
+            result.warnings.push_back("TRANSIENT_ADAPTIVE_TIME_STEP_CUTS_"+std::to_string(model.hydraulic.time_step_cuts));
         return result;
     }
 
@@ -2166,6 +2207,8 @@ RockResult solve_transient_seepage_mechanics(RockModel& model,const ProgressCall
     }
     model.hydraulic.history=std::move(history);
     result.warnings.push_back("TRANSIENT_ONE_WAY_COUPLING_EACH_STEP");
+    if(hydraulic.time_step_cuts>0)
+        result.warnings.push_back("TRANSIENT_ADAPTIVE_TIME_STEP_CUTS_"+std::to_string(hydraulic.time_step_cuts));
     return result;
 }
 

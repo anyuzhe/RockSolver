@@ -1470,6 +1470,30 @@ int main() {
                mean_saturation(rainfall.history.front().zone_saturation));
     }
 
+    // Automatic time-step cutting: a step whose Picard iteration cannot converge within the iteration limit is
+    // halved (down to dt/64) and still yields exactly one history entry at the requested time.
+    {
+        auto cut_config=rainfall_config;
+        cut_config.seepage.duration_s=60.0;
+        cut_config.seepage.time_step_s=60.0;
+        cut_config.seepage.nonlinear_max_iterations=5;
+        cut_config.seepage.nonlinear_relative_tolerance=1e-8;
+        auto cut_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,cut_config);
+        const auto cut=rocksolver::solve_unsaturated_seepage(cut_model);
+        assert(cut.converged);
+        assert(cut.time_step_cuts>0);
+        assert(cut.history.size()==2);
+        assert(std::abs(cut.history.back().time_s-60.0)<1e-9);
+        assert(cut.relative_mass_balance_error<1e-6);
+        auto no_cut_config=cut_config;
+        no_cut_config.seepage.nonlinear_max_iterations=1;
+        auto no_cut_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,no_cut_config);
+        const auto no_cut=rocksolver::solve_unsaturated_seepage(no_cut_model);
+        // With a single Picard iteration even dt/64 cannot converge: the failure is still reported, not hidden.
+        assert(!no_cut.converged);
+        assert(no_cut.time_step_cuts>0);
+    }
+
     // FLAC3D 7's separate no-capillarity law keeps p=0 below saturation one.
     // This verifies its explicit nodal water volume and rain/runoff accounting
     // without changing the van Genuchten branch above.
