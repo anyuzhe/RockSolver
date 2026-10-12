@@ -433,7 +433,7 @@ rocksolver::ModelConfig model_config(const std::string& text) {
     // Both flags set is the persisted encoding for region-material-bands-only reduction.
     for (const auto& line : web.interfaces) {
         const auto fields=split(line,'|');
-        if(fields.size()!=12) throw std::invalid_argument("invalid interface record");
+        if(fields.size()!=12&&fields.size()!=14) throw std::invalid_argument("invalid interface record");
         rocksolver::InterfaceConfig value;
         value.name=fields[0];
         value.enabled=std::stoi(fields[1])!=0;
@@ -445,6 +445,14 @@ rocksolver::ModelConfig model_config(const std::string& text) {
         value.friction_deg=std::stod(fields[9]);
         value.tensile_strength_pa=std::stod(fields[10]);
         value.replace_source_with_host=std::stoi(fields[11])!=0;
+        if(fields.size()==14){
+            const int mode=std::stoi(fields[12]);
+            if(mode<0||mode>2) throw std::invalid_argument("invalid interface hydraulic mode");
+            value.hydraulic_mode=static_cast<rocksolver::InterfaceHydraulicMode>(mode);
+            value.leakage_coefficient_1_s=std::stod(fields[13]);
+            if(!(value.leakage_coefficient_1_s>=0.0)||!std::isfinite(value.leakage_coefficient_1_s))
+                throw std::invalid_argument("interface leakage coefficient must be finite and non-negative");
+        }
         config.interfaces.push_back(std::move(value));
     }
     for (const auto& line : web.cables) {

@@ -266,23 +266,35 @@ bool selected(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& 
 // transparent (as in FLAC3D): the two copies are tied to the same head, and the faces
 // that lie on the split plane are not exterior boundaries.
 struct InterfaceHydraulics {
-    std::vector<std::pair<std::size_t,std::size_t>> ties;   // (slave, master)
+    // (slave, master, conductance m^2/s); conductance < 0 marks a transparent (penalty) tie.
+    struct Tie {std::size_t slave,master;double conductance;};
+    std::vector<Tie> ties;
     std::vector<char> on_split_plane;                        // per node
 };
 
 InterfaceHydraulics interface_hydraulics(const RockModel& model){
     InterfaceHydraulics result;
     result.on_split_plane.assign(model.nodes.size(),0);
-    std::set<std::pair<std::size_t,std::size_t>> unique;
+    std::map<std::pair<std::size_t,std::size_t>,double> merged;   // keeps the strongest rule per node pair
     for(const auto& interface:model.interfaces)
         for(const auto& facet:interface.facets)
             for(std::size_t i=0;i<facet.master_nodes.size()&&i<facet.slave_nodes.size();++i){
                 const auto master=facet.master_nodes[i],slave=facet.slave_nodes[i];
                 if(master==slave)continue;
-                unique.emplace(slave,master);
                 result.on_split_plane[master]=1;result.on_split_plane[slave]=1;
+                const auto mode=interface.config.hydraulic_mode;
+                if(mode==InterfaceHydraulicMode::Sealed)continue;
+                double conductance=-1.0;
+                if(mode==InterfaceHydraulicMode::Leaky)
+                    conductance=interface.config.leakage_coefficient_1_s*facet.area_m2/
+                        static_cast<double>(facet.master_nodes.size());
+                const auto key=std::make_pair(slave,master);
+                const auto found=merged.find(key);
+                if(found==merged.end())merged.emplace(key,conductance);
+                else if(conductance<0.0||found->second<0.0)found->second=-1.0;
+                else found->second+=conductance;
             }
-    result.ties.assign(unique.begin(),unique.end());
+    for(const auto& [key,conductance]:merged)result.ties.push_back({key.first,key.second,conductance});
     return result;
 }
 
@@ -304,7 +316,7 @@ std::vector<BoundaryFace> boundary_faces(const RockModel& model) {
     std::vector<BoundaryFace> result;
     const auto split=interface_hydraulics(model);
     for(const auto& [key,candidate]:faces)if(candidate.count==1){
-        if(!split.ties.empty()&&split.on_split_plane[candidate.nodes[0]]&&
+        if(split.on_split_plane[candidate.nodes[0]]&&
            split.on_split_plane[candidate.nodes[1]]&&split.on_split_plane[candidate.nodes[2]])continue;
         const Vec3 a=model.nodes[candidate.nodes[0]].position;
         const Vec3 b=model.nodes[candidate.nodes[1]].position;
@@ -341,9 +353,11 @@ void add_interface_ties(const RockModel& model,SparseRows& rows){
     }
     if(!(largest>0.0))return;
     const double penalty=1.0e7*largest;
-    for(const auto& [slave,master]:split.ties){
-        rows[slave][slave]+=penalty;rows[master][master]+=penalty;
-        rows[slave][master]-=penalty;rows[master][slave]-=penalty;
+    for(const auto& tie:split.ties){
+        const double g=tie.conductance<0.0?penalty:tie.conductance;
+        if(!(g>0.0))continue;
+        rows[tie.slave][tie.slave]+=g;rows[tie.master][tie.master]+=g;
+        rows[tie.slave][tie.master]-=g;rows[tie.master][tie.slave]-=g;
     }
 }
 

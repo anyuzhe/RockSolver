@@ -761,7 +761,7 @@ int main() {
 *ELEMENT,TYPE=C3D8,ELSET=HOST_RIGHT
 3,9,13,14,10,11,15,16,12
 )INP";
-        const auto make=[&](bool with_interface,bool transient,bool two_way){
+        const auto make=[&](bool with_interface,bool transient,bool two_way,rocksolver::InterfaceHydraulicMode mode=rocksolver::InterfaceHydraulicMode::Transparent,double leakage=0.0){
             rocksolver::ModelConfig config;
             config.scenario=rocksolver::Scenario::Slope;
             config.material.type=rocksolver::MaterialType::Elastic;
@@ -776,6 +776,7 @@ int main() {
                     .moving_side_hint={-1,0,0}});
                 config.interfaces[0].normal_stiffness_pa_m=1.0e10;config.interfaces[0].shear_stiffness_pa_m=1.0e10;
                 config.interfaces[0].friction_deg=30.0;
+                config.interfaces[0].hydraulic_mode=mode;config.interfaces[0].leakage_coefficient_1_s=leakage;
             }
             auto& seepage=config.seepage;
             seepage.enabled=true;seepage.fluid_density_kg_m3=1000.0;
@@ -809,6 +810,27 @@ int main() {
             for(std::size_t k=0;k<facet.master_nodes.size();++k)
                 assert(std::abs(split_state.head_m[facet.master_nodes[k]]-split_state.head_m[facet.slave_nodes[k]])<1.0e-5);
         assert(split_state.relative_mass_balance_error<1.0e-6);
+        // Hydraulic modes: head 10 m at x=0, 0 at x=3, K=1e-4 m/s, unit cross-section, so
+        // the transparent bar passes Q = 10/(3/1e-4) and a leaky plane adds 1/(C*A) in series.
+        {
+            const double flow_transparent=split_state.outflow_m3_s;
+            assert(std::abs(flow_transparent-10.0*1.0e-4/3.0)<1.0e-9);
+            auto sealed=make(true,false,false,rocksolver::InterfaceHydraulicMode::Sealed);
+            const auto sealed_state=rocksolver::solve_steady_seepage(sealed);
+            assert(sealed_state.converged&&sealed_state.outflow_m3_s<1.0e-12);
+            double jump=0.0;
+            for(const auto& facet:sealed.interfaces[0].facets)
+                for(std::size_t k=0;k<facet.master_nodes.size();++k)
+                    jump=std::max(jump,std::abs(sealed_state.head_m[facet.master_nodes[k]]-sealed_state.head_m[facet.slave_nodes[k]]));
+            assert(jump>9.9);   // one side stays at 10 m, the other at 0 m
+            const double leak=1.0/(3.0/1.0e-4);          // interface resistance equal to the bar's
+            auto leaky=make(true,false,false,rocksolver::InterfaceHydraulicMode::Leaky,leak);
+            const auto leaky_state=rocksolver::solve_steady_seepage(leaky);
+            assert(leaky_state.converged);
+            const double expected=10.0/(3.0/1.0e-4+1.0/leak);
+            assert(std::abs(leaky_state.outflow_m3_s-expected)<1.0e-4*expected);
+            assert(leaky_state.relative_mass_balance_error<1.0e-6);
+        }
         // One-way and two-way transient runs with the interface.
         auto one_way=make(true,true,false);
         assert(rocksolver::solve_transient_seepage_mechanics(one_way).converged);

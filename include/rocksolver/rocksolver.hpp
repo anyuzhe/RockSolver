@@ -302,6 +302,8 @@ struct CableState {
 // Optional zero-thickness discontinuity. Empty `interfaces` preserves the
 // pre-interface solver path exactly. source_group is only a geometric carrier:
 // when replace_source_with_host is true its zones use the host continuum material.
+enum class InterfaceHydraulicMode { Transparent, Sealed, Leaky };
+
 struct InterfaceConfig {
     std::string name{"Interface"};
     bool enabled{true};
@@ -313,6 +315,12 @@ struct InterfaceConfig {
     double friction_deg{40.0};
     double tensile_strength_pa{0.0};
     bool replace_source_with_host{true};
+    // Hydraulic behaviour across the interface (water-coupled runs only):
+    // Transparent = the two copies of a node share one head (FLAC default);
+    // Sealed      = impermeable plane (heads may jump across it);
+    // Leaky       = finite leakage, flow per unit area = leakage_coefficient_1_s * head jump.
+    InterfaceHydraulicMode hydraulic_mode{InterfaceHydraulicMode::Transparent};
+    double leakage_coefficient_1_s{0.0};
 };
 
 struct InterfaceFacet {
