@@ -178,6 +178,7 @@ rocksolver::HydraulicBoundarySelector hydraulic_boundary_selector(const std::str
     if(value=="z-min")return rocksolver::HydraulicBoundarySelector::ZMin;
     if(value=="z-max")return rocksolver::HydraulicBoundarySelector::ZMax;
     if(value=="plane")return rocksolver::HydraulicBoundarySelector::Plane;
+    if(value=="cylinder")return rocksolver::HydraulicBoundarySelector::Cylinder;
     throw std::invalid_argument("invalid hydraulic boundary selector");
 }
 
@@ -280,6 +281,23 @@ rocksolver::ModelConfig model_config(const std::string& text) {
     config.water.plane_normal = {number(web, "waterPlaneNormalX", 0.0),
                                  number(web, "waterPlaneNormalY", 0.0),
                                  number(web, "waterPlaneNormalZ", 1.0)};
+    if (auto it=web.values.find("waterLevelSamples"); it!=web.values.end()) {
+        auto samples=std::make_shared<rocksolver::WaterLevelSamples>();
+        for (const auto& row : split(it->second, ';')) {
+            const auto values=split(row, ',');
+            if (values.size()!=3) throw std::invalid_argument("invalid groundwater sample");
+            std::array<double,3> xyz{};
+            for (unsigned k=0; k<3; ++k) {
+                std::size_t used=0;
+                xyz[k]=std::stod(values[k], &used);
+                if (used!=values[k].size() || !std::isfinite(xyz[k])) throw std::invalid_argument("invalid groundwater coordinate");
+            }
+            if (!samples->emplace(std::array<double,2>{xyz[0],xyz[1]},xyz[2]).second)
+                throw std::invalid_argument("duplicate groundwater sample");
+        }
+        if (samples->empty()) throw std::invalid_argument("missing groundwater samples");
+        config.water.sampled_levels=std::move(samples);
+    }
     config.water.auto_saturated_density = integer(web, "waterAutoSaturatedDensity", 0) != 0;
     if(config.water.auto_saturated_density) {
         const auto found=web.values.find("waterSaturatedDensitiesKgM3");
@@ -367,7 +385,7 @@ rocksolver::ModelConfig model_config(const std::string& text) {
     }
     for(const auto& row:web.hydraulic_boundaries) {
         const auto fields=split(row,'|');
-        if(fields.size()!=11)throw std::invalid_argument("hydraulic boundary requires eleven fields");
+        if(fields.size()<11||fields.size()>16)throw std::invalid_argument("hydraulic boundary requires eleven to sixteen fields");
         rocksolver::HydraulicBoundary boundary;
         boundary.name=fields[0];
         boundary.kind=hydraulic_boundary_kind(fields[1]);
@@ -376,6 +394,11 @@ rocksolver::ModelConfig model_config(const std::string& text) {
         boundary.plane_origin_m={std::stod(fields[4]),std::stod(fields[5]),std::stod(fields[6])};
         boundary.plane_normal={std::stod(fields[7]),std::stod(fields[8]),std::stod(fields[9])};
         boundary.tolerance_m=std::stod(fields[10]);
+        if(fields.size()>=12&&!fields[11].empty())boundary.radius_m=std::stod(fields[11]);
+        if(fields.size()>=13&&!fields[12].empty())boundary.z_min_m=std::stod(fields[12]);
+        if(fields.size()>=14&&!fields[13].empty())boundary.z_max_m=std::stod(fields[13]);
+        if(fields.size()>=15&&!fields[14].empty())boundary.x_min_m=std::stod(fields[14]);
+        if(fields.size()>=16&&!fields[15].empty())boundary.x_max_m=std::stod(fields[15]);
         config.seepage.boundaries.push_back(std::move(boundary));
     }
     for(const auto& row:web.hydraulic_boundary_history) {

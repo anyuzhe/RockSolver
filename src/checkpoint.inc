@@ -238,6 +238,12 @@ std::string save_checkpoint(const RockModel& model, const RockResult& result) {
     a(static_mass,host_contact,region_contact);
     bool rigid_top_platen=model.config.solver.rigid_top_platen_z;
     a(rigid_top_platen);
+    if (auto levels=model.config.water.sampled_levels) {
+        std::string tag="water-levels-v1";
+        a(tag);
+        a.number(levels->size());
+        for (const auto& [xy,z] : *levels) { a.number(xy[0]); a.number(xy[1]); a.number(z); }
+    }
     return out;
 }
 void restore_checkpoint(const std::string& text, RockModel& model, RockResult& result) {
@@ -265,6 +271,21 @@ void restore_checkpoint(const std::string& text, RockModel& model, RockResult& r
             m.config.region_materials[i].material.flac3d7_smrm_contact=region_contact[i];
         in >> std::ws;
         if(!in.eof()) a(m.config.solver.rigid_top_platen_z);
+        in >> std::ws;
+        if (!in.eof()) {
+            std::string tag;
+            a(tag);
+            if (tag!="water-levels-v1") throw std::invalid_argument("未知的恢复状态扩展");
+            auto levels=std::make_shared<WaterLevelSamples>();
+            auto count=a.count();
+            for (std::size_t i=0; i<count; ++i) {
+                std::array<double,2> xy{}; double z;
+                a(xy,z);
+                if (!levels->emplace(xy,z).second) throw std::invalid_argument("恢复水位样点重复");
+            }
+            if (levels->empty()) throw std::invalid_argument("恢复水位面为空");
+            m.config.water.sampled_levels=std::move(levels);
+        }
     }
     else if(version=="0.9.7-smrm-flac3d700" ||
             version=="0.9.5-cable-effective-confinement") a(m,r);

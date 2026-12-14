@@ -17,6 +17,9 @@
 #include <vector>
 
 namespace rocksolver {
+namespace { bool picard_damping_enabled=true; }
+void set_picard_damping_enabled(bool enabled){picard_damping_enabled=enabled;}
+
 namespace {
 
 constexpr double kSmall = 1.0e-30;
@@ -99,13 +102,6 @@ const Tensor& zone_tensor(const std::vector<Tensor>& tensors,std::size_t zone_in
     return tensors.at(zone_index);
 }
 
-double fixed_water_surface_z(const WaterConfig& water,const Vec3& position) {
-    if(!water.plane_enabled)return water.table_z_m;
-    return water.plane_origin_m.z-
-        (water.plane_normal.x*(position.x-water.plane_origin_m.x)+
-         water.plane_normal.y*(position.y-water.plane_origin_m.y))/water.plane_normal.z;
-}
-
 double existing_zone_pore_pressure(const RockModel& model,const Zone& zone) {
     double value=0.0;
     if(model.hydraulic.valid && model.hydraulic.nodal_pore_pressure_pa.size()==model.nodes.size()){
@@ -116,7 +112,7 @@ double existing_zone_pore_pressure(const RockModel& model,const Zone& zone) {
     for(const auto node:zone.nodes){
         const auto& position=model.nodes[node].position;
         value+=std::max(0.0,model.config.water.density_kg_m3*model.config.gravity_m_s2*
-            (fixed_water_surface_z(model.config.water,position)-position.z));
+            (model.config.water.surface_z(position)-position.z));
     }
     return value/static_cast<double>(zone.nodes.size());
 }
@@ -244,7 +240,7 @@ Bounds bounds(const RockModel& model) {
     return {low,high,span*1.0e-8};
 }
 
-bool selected(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& box) {
+bool selected_by_geometry(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& box) {
     const double tolerance=boundary.tolerance_m>0.0?boundary.tolerance_m:box.tolerance;
     switch(boundary.selector){
         case HydraulicBoundarySelector::XMin:return std::abs(point.x-box.low.x)<=tolerance;
@@ -259,8 +255,26 @@ bool selected(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& 
                 throw std::invalid_argument("hydraulic plane boundary requires a nonzero normal");
             return std::abs(dot3(sub(point,boundary.plane_origin_m),boundary.plane_normal)/normal_length)<=tolerance;
         }
+        case HydraulicBoundarySelector::Cylinder:{
+            const double axis_length=length(boundary.plane_normal);
+            if(!std::isfinite(axis_length)||axis_length<=kSmall)
+                throw std::invalid_argument("hydraulic cylinder boundary requires a nonzero axis direction");
+            if(!std::isfinite(boundary.radius_m)||boundary.radius_m<=0.0)
+                throw std::invalid_argument("hydraulic cylinder boundary requires a positive radius");
+            const Vec3 axis=scale(boundary.plane_normal,1.0/axis_length);
+            const Vec3 offset=sub(point,boundary.plane_origin_m);
+            const Vec3 radial=sub(offset,scale(axis,dot3(offset,axis)));
+            return std::abs(length(radial)-boundary.radius_m)<=tolerance;
+        }
     }
     return false;
+}
+
+bool selected(const Vec3& point,const HydraulicBoundary& boundary,const Bounds& box) {
+    if(!selected_by_geometry(point,boundary,box))return false;
+    const double tolerance=boundary.tolerance_m>0.0?boundary.tolerance_m:box.tolerance;
+    return point.z>=boundary.z_min_m-tolerance&&point.z<=boundary.z_max_m+tolerance&&
+           point.x>=boundary.x_min_m-tolerance&&point.x<=boundary.x_max_m+tolerance;
 }
 
 // Interfaces split nodes into a master and a slave copy. They are hydraulically
@@ -565,6 +579,9 @@ HydraulicState solve_steady_seepage(RockModel& model) {
     state.nodal_pore_pressure_pa.resize(model.nodes.size());
     for(std::size_t i=0;i<model.nodes.size();++i)
         state.nodal_pore_pressure_pa[i]=rho_g*(head[i]-model.nodes[i].position.z);
+    // Steady seepage is the fully saturated problem: report saturation 1 (not the zero default of an unset field).
+    state.nodal_saturation.assign(model.nodes.size(),1.0);
+    state.zone_saturation.assign(model.zones.size(),1.0);
     state.zone_head_m.resize(model.zones.size());
     state.zone_darcy_velocity_m_s.resize(model.zones.size());
     for(std::size_t zi=0;zi<model.zones.size();++zi){
@@ -1001,6 +1018,7 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
         snapshot.nodal_saturation=state.nodal_saturation;snapshot.zone_head_m=state.zone_head_m;
         snapshot.zone_saturation=state.zone_saturation;
         snapshot.zone_darcy_velocity_m_s=state.zone_darcy_velocity_m_s;
+        snapshot.nodal_boundary_outward_flux_m3_s=state.nodal_boundary_outward_flux_m3_s;
         return snapshot;
     };
 
@@ -1111,7 +1129,7 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
             // Picard can fall into a two-cycle at a sharp wetting front (the capacity secant and the ponding set
             // flip between two states).  Late iterations are therefore under-relaxed; a converged fixed point is
             // unchanged because the stopping test uses the full (undamped) update.
-            if(nonlinear>=15){
+            if(picard_damping_enabled&&nonlinear>=15){
                 const double omega=nonlinear>=30?0.25:0.5;
                 for(std::size_t i=0;i<next.size();++i)next[i]=guess[i]+omega*(next[i]-guess[i]);
             }
@@ -1145,11 +1163,19 @@ HydraulicState solve_unsaturated_seepage(RockModel& model) {
             state.rainfall_runoff_m3_s+=std::max(0.0,final_rainfall_precipitation[node]-infiltration);
         }
         state.inflow_m3_s=0.0;state.outflow_m3_s=0.0;
+        // per-node outward boundary flux (m^3/s): Neumann loads (rainfall, flux) plus the reactions of the prescribed-head and
+        // seepage-face nodes; positive = water leaves the model there (a spring on a seepage face), negative = enters
+        state.nodal_boundary_outward_flux_m3_s.assign(head.size(),0.0);
         const auto add_outward=[&](double outward){if(outward>=0.0)state.outflow_m3_s+=outward;else state.inflow_m3_s-=outward;};
-        for(const double load:final_boundary_load)add_outward(-load);
+        for(std::size_t i=0;i<final_boundary_load.size();++i){
+            state.nodal_boundary_outward_flux_m3_s[i]=-final_boundary_load[i];
+            add_outward(-final_boundary_load[i]);
+        }
         for(const auto& [node,value]:final_prescribed){
             (void)value;
-            add_outward(-(conductivity_head[node]+stored_head[node]/dt-final_boundary_load[node]));
+            const double reaction=conductivity_head[node]+stored_head[node]/dt-final_boundary_load[node];
+            state.nodal_boundary_outward_flux_m3_s[node]-=reaction;
+            add_outward(-reaction);
         }
         state.net_outflow_m3_s=state.outflow_m3_s-state.inflow_m3_s;
         double storage_change=0.0,domain_volume=0.0;

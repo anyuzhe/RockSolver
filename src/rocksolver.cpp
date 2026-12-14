@@ -22,6 +22,19 @@
 #include <unordered_map>
 
 namespace rocksolver {
+
+double WaterConfig::surface_z(const Vec3& position) const {
+    if (sampled_levels) {
+        const auto sample = sampled_levels->find({position.x, position.y});
+        if (sample == sampled_levels->end())
+            throw std::invalid_argument("给定地下水面缺少当前网格节点的水位");
+        return sample->second;
+    }
+    if (!plane_enabled) return table_z_m;
+    return plane_origin_m.z - (plane_normal.x * (position.x - plane_origin_m.x)
+        + plane_normal.y * (position.y - plane_origin_m.y)) / plane_normal.z;
+}
+
 namespace {
 
 constexpr double kTiny = 1.0e-18;
@@ -302,13 +315,6 @@ void validate_water(const ModelConfig& config) {
         throw std::invalid_argument("saturated density is required for every material");
 }
 
-double water_surface_z(const WaterConfig& water, const Vec3& position) {
-    if(!water.plane_enabled)return water.table_z_m;
-    return water.plane_origin_m.z-
-        (water.plane_normal.x*(position.x-water.plane_origin_m.x)+
-         water.plane_normal.y*(position.y-water.plane_origin_m.y))/water.plane_normal.z;
-}
-
 double node_pore_pressure(const RockModel& model, std::size_t node_index) {
     if(model.hydraulic.valid && model.hydraulic.nodal_pore_pressure_pa.size()==model.nodes.size())
         return model.hydraulic.nodal_pore_pressure_pa.at(node_index);
@@ -316,15 +322,22 @@ double node_pore_pressure(const RockModel& model, std::size_t node_index) {
     if (!water.enabled) return 0.0;
     const auto& position=model.nodes[node_index].position;
     return std::max(0.0, water.density_kg_m3 * model.config.gravity_m_s2 *
-                             (water_surface_z(water,position)-position.z));
+                             (water.surface_z(position)-position.z));
 }
 
-double zone_density(const RockModel& model, const Zone& zone, const Vec3& center) {
+double zone_density(const RockModel& model, const Zone& zone, const Vec3& center,
+                    const std::vector<std::size_t>& corners) {
     const auto& water=model.config.water;
     if(water.auto_saturated_density && model.hydraulic.valid)
         return water.saturated_densities_kg_m3.at(zone.material_index);
-    if(water.enabled && water.auto_saturated_density && center.z<=water_surface_z(water,center))
-        return water.saturated_densities_kg_m3.at(zone.material_index);
+    if (water.enabled && water.auto_saturated_density) {
+        double level = 0.0;
+        if (water.sampled_levels) {
+            for (auto node : corners) level += water.surface_z(model.nodes[node].position);
+            level /= static_cast<double>(corners.size());
+        } else level = water.surface_z(center);
+        if (center.z <= level) return water.saturated_densities_kg_m3.at(zone.material_index);
+    }
     return zone_material(model,zone).density_kg_m3;
 }
 
@@ -531,7 +544,7 @@ void reset_mass(RockModel& model) {
         for(const auto node:cell.nodes)center+=model.nodes[node].position;
         center=center*(1.0/static_cast<double>(cell.nodes.size()));
         for(const auto zi:cell.subzones)
-            densities[zi]=zone_density(model,model.zones[zi],center);
+            densities[zi]=zone_density(model,model.zones[zi],center,cell.nodes);
     }
     for (std::size_t zi=0;zi<model.zones.size();++zi) {
         Zone& zone=model.zones[zi];
@@ -541,7 +554,7 @@ void reset_mass(RockModel& model) {
             Vec3 center{};
             for(const auto node:zone.nodes)center+=model.nodes[node].position;
             center=center*0.25;
-            densities[zi]=zone_density(model,zone,center);
+            densities[zi]=zone_density(model,zone,center,zone.nodes);
         }
         const double lump = densities[zi] * zone.volume_m3 * zone.integration_weight / 4.0;
         for (const std::size_t node : zone.nodes) model.nodes[node].mass_kg += lump;
@@ -2594,6 +2607,12 @@ ResourceEstimate estimate_resources(const RockModel& model) {
     return estimate;
 }
 
+namespace {
+double& history_budget_storage(){static double budget=8.0e6;return budget;}
+}
+double hydraulic_history_number_budget(){return history_budget_storage();}
+void set_hydraulic_history_number_budget(double numbers){history_budget_storage()=numbers>0.0?numbers:8.0e6;}
+
 std::string result_to_json(const RockModel& model, const RockResult& result) {
     if(!model.physical_cells.empty()) {
         RockModel physical=model;
@@ -2811,6 +2830,12 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
     if(model.hydraulic.valid)for(std::size_t i=0;i<model.hydraulic.head_m.size();++i){if(i)out<<',';out<<model.hydraulic.head_m[i];}
     out << "],\"porePressureMpa\":[";
     if(model.hydraulic.valid)for(std::size_t i=0;i<model.hydraulic.nodal_pore_pressure_pa.size();++i){if(i)out<<',';out<<model.hydraulic.nodal_pore_pressure_pa[i]*1e-6;}
+    else if (model.config.water.sampled_levels)
+        for (std::size_t i=0; i<model.nodes.size(); ++i) { if(i)out<<','; out<<node_pore_pressure(model,i)*1e-6; }
+    if (model.config.water.sampled_levels && !model.hydraulic.valid) {
+        out << "],\"prescribedWaterLevelM\":[";
+        for (std::size_t i=0; i<model.nodes.size(); ++i) { if(i)out<<','; out<<model.config.water.surface_z(model.nodes[i].position); }
+    }
     out << "],\"matricSuctionMpa\":[";
     if(model.hydraulic.valid && model.config.seepage.unsaturated)
         for(std::size_t i=0;i<model.hydraulic.head_m.size();++i){
@@ -2820,6 +2845,8 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         }
     out << "],\"saturation\":[";
     if(model.hydraulic.valid)for(std::size_t i=0;i<model.hydraulic.nodal_saturation.size();++i){if(i)out<<',';out<<model.hydraulic.nodal_saturation[i];}
+    out << "],\"boundaryOutwardFluxM3S\":[";
+    if(model.hydraulic.valid)for(std::size_t i=0;i<model.hydraulic.nodal_boundary_outward_flux_m3_s.size();++i){if(i)out<<',';out<<model.hydraulic.nodal_boundary_outward_flux_m3_s[i];}
     out << "]},\"zone\":{";
     out << "\"stressMpa\":[";
     for (std::size_t i = 0; i < model.zones.size(); ++i) {
@@ -2837,7 +2864,7 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         Vec3 center{};
         for(const auto node:model.zones[i].nodes)center+=model.nodes[node].position;
         center=center*(1.0/static_cast<double>(model.zones[i].nodes.size()));
-        out << zone_density(model,model.zones[i],center);
+        out << zone_density(model,model.zones[i],center,model.zones[i].nodes);
     }
     out << "],\"hydraulicHeadM\":[";
     if(model.hydraulic.valid)for(std::size_t i=0;i<model.zones.size();++i){if(i)out<<',';out<<(i<model.hydraulic.zone_head_m.size()?model.hydraulic.zone_head_m[i]:0.0);}
@@ -2987,9 +3014,29 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
            <<",\"noShearFailureFacets\":"<<no_shear_failure
            <<",\"tensionFailedFacets\":"<<tension_failed<<'}';
     }
+    // Every snapshot carries node and zone fields; hundreds of them can exceed what the browser (2 GB WebAssembly heap plus
+    // the JSON string and its parsed copy) can hold, so long histories are thinned by an even stride (first and last kept).
+    const double kHistoryNumberBudget=hydraulic_history_number_budget();
+    std::size_t history_stride=1;
+    const std::size_t history_total=model.hydraulic.history.size();
+    if(history_total>2){
+        const auto& last=model.hydraulic.history.back();
+        const double per_snapshot=std::max(1.0,static_cast<double>(
+            last.head_m.size()+last.nodal_boundary_outward_flux_m3_s.size()+last.nodal_pore_pressure_pa.size()
+            +last.nodal_saturation.size()+3*last.nodal_displacement_m.size()+last.nodal_biot_modulus_pa.size()
+            +last.zone_head_m.size()+last.zone_saturation.size()+last.zone_porosity.size()
+            +6*last.zone_conductivity_m_s.size()+3*last.zone_joint_aperture_m.size()
+            +3*last.zone_joint_normal_stress_mpa.size()+3*last.zone_darcy_velocity_m_s.size()
+            +6*last.zone_stress_pa.size()));
+        const std::size_t keep=std::max<std::size_t>(8,static_cast<std::size_t>(kHistoryNumberBudget/per_snapshot));
+        if(history_total>keep)history_stride=(history_total-1+keep-2)/(keep-1);
+    }
     out << "],\"hydraulicHistory\":[";
+    bool first_snapshot=true;
     for(std::size_t hi=0;hi<model.hydraulic.history.size();++hi){
-        if(hi)out<<',';
+        if(history_stride>1&&hi%history_stride!=0&&hi+1!=history_total)continue;
+        if(!first_snapshot)out<<',';
+        first_snapshot=false;
         const auto& snapshot=model.hydraulic.history[hi];
         out<<"{\"timeS\":"<<snapshot.time_s
            <<",\"iterations\":"<<snapshot.iterations
@@ -3050,7 +3097,8 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         }
         out<<"]}";
     }
-    out << "],\"stages\":[";
+    out << "],\"hydraulicHistoryStride\":" << history_stride << ",\"hydraulicHistoryTotal\":" << history_total
+        << ",\"stages\":[";
     for (std::size_t i = 0; i < result.stages.size(); ++i) {
         if (i) out << ',';
         const StageResult& stage = result.stages[i];
@@ -3071,6 +3119,7 @@ std::string result_to_json(const RockModel& model, const RockResult& result) {
         if (i) out << ',';
         out << '"' << json_escape(result.warnings[i]) << '"';
     }
+    if (history_stride > 1) out << (result.warnings.empty() ? "" : ",") << "\"HYDRAULIC_HISTORY_THINNED_STRIDE_" << history_stride << '"';
     out << "]}";
     return out.str();
 }

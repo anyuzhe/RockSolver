@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,7 @@ enum class HydraulicBoundarySelector : std::uint8_t {
     ZMin,
     ZMax,
     Plane,
+    Cylinder,   // nodes on the cylinder of radius radius_m around the axis (origin + normal direction), e.g. a tunnel wall
 };
 
 struct HydraulicHistoryPoint {
@@ -67,6 +69,14 @@ struct HydraulicBoundary {
     Vec3 plane_origin_m{};
     Vec3 plane_normal{0.0, 0.0, 1.0};
     double tolerance_m{0.0};  // 0 => mesh-scale automatic tolerance
+    double radius_m{0.0};     // Cylinder selector only: radius around the axis (plane_origin_m + plane_normal direction)
+    // Optional elevation (and x) window applied to every selector (a node is selected only when z_min_m <= z <= z_max_m, widened by the
+    // tolerance); lets a reservoir or tail-water level cut a face into a wetted part and a dry part.
+    double z_min_m{-std::numeric_limits<double>::infinity()};
+    double z_max_m{std::numeric_limits<double>::infinity()};
+    // Same for the x coordinate (e.g. a tail-water level that only covers the toe platform, not the interior nodes at that elevation).
+    double x_min_m{-std::numeric_limits<double>::infinity()};
+    double x_max_m{std::numeric_limits<double>::infinity()};
     // Optional piecewise-linear value history used by transient flow.
     // An empty history keeps value constant.
     std::vector<HydraulicHistoryPoint> history;
@@ -340,7 +350,11 @@ struct InterfaceState {
     std::vector<InterfaceFacet> facets;
 };
 
+using WaterLevelSamples = std::map<std::array<double, 2>, double>;
+
 struct WaterConfig {
+    std::shared_ptr<const WaterLevelSamples> sampled_levels;
+    double surface_z(const Vec3& position) const;
     bool enabled{false};
     double table_z_m{0.0};
     double density_kg_m3{1000.0};
@@ -596,6 +610,11 @@ RockResult solve(RockModel& model, const ProgressCallback& progress = {});
 RockResult reduction_trial(RockModel&, double factor, const ProgressCallback& = {});
 ResourceEstimate estimate_resources(const ModelConfig& config);
 ResourceEstimate estimate_resources(const RockModel& model);
+// Budget (numbers per result JSON) that decides how many hydraulic-history snapshots are written; long histories are thinned.
+// Late-iteration Picard under-relaxation of the unsaturated solver (on by default); switchable for regression tests only.
+void set_picard_damping_enabled(bool enabled);
+double hydraulic_history_number_budget();
+void set_hydraulic_history_number_budget(double numbers);
 std::string result_to_json(const RockModel& model, const RockResult& result);
 const char* scenario_name(Scenario scenario);
 const char* material_name(MaterialType material);

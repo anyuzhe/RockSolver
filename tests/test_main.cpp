@@ -266,7 +266,7 @@ int main() {
     auto dry_model = rocksolver::generate_model(hydro);
     for (auto& node : dry_model.nodes) node.fixed = {true, true, true};
     const auto dry_result = rocksolver::solve(dry_model);
-    hydro.water = {true, 200.0, 1000.0};
+    hydro.water = {.enabled = true, .table_z_m = 200.0, .density_kg_m3 = 1000.0};
     auto wet_model = rocksolver::generate_model(hydro);
     for (auto& node : wet_model.nodes) node.fixed = {true, true, true};
     const auto wet_result = rocksolver::solve(wet_model);
@@ -938,6 +938,69 @@ int main() {
     };
     auto seepage_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,seepage_config);
     const auto seepage=rocksolver::solve_steady_seepage(seepage_model);
+    // Cylinder selector (tunnel wall): the axis is z through the origin with radius 1, which selects exactly the cube nodes
+    // (1,0,*) and (0,1,*); the opposite corner column (1,1,*) is held at head 0 through a plane selector.
+    {
+        auto cylinder_config=seepage_config;
+        cylinder_config.seepage.boundaries={
+            {.name="wall",.kind=rocksolver::HydraulicBoundaryKind::Head,
+             .selector=rocksolver::HydraulicBoundarySelector::Cylinder,.value=7.0,
+             .plane_origin_m={0.0,0.0,0.0},.plane_normal={0.0,0.0,1.0},.tolerance_m=1e-9,.radius_m=1.0},
+            {.name="far corner",.kind=rocksolver::HydraulicBoundaryKind::Head,
+             .selector=rocksolver::HydraulicBoundarySelector::Plane,.value=0.0,
+             .plane_origin_m={1.0,1.0,0.0},.plane_normal={1.0,1.0,0.0},.tolerance_m=1e-9},
+        };
+        auto cylinder_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,cylinder_config);
+        const auto cylinder=rocksolver::solve_steady_seepage(cylinder_model);
+        assert(cylinder.converged);
+        for(std::size_t i=0;i<cylinder_model.nodes.size();++i){
+            const auto& p=cylinder_model.nodes[i].position;
+            const bool on_wall=std::abs(std::hypot(p.x,p.y)-1.0)<1e-12;
+            const bool corner=std::abs(p.x-1.0)<1e-12&&std::abs(p.y-1.0)<1e-12;
+            if(on_wall)assert(std::abs(cylinder.head_m[i]-7.0)<1e-12);
+            else if(corner)assert(std::abs(cylinder.head_m[i])<1e-12);
+            else assert(cylinder.head_m[i]>0.0&&cylinder.head_m[i]<7.0);     // the axis column lies strictly between
+        }
+        auto bad_config=cylinder_config;
+        bad_config.seepage.boundaries[0].radius_m=0.0;
+        auto bad_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,bad_config);
+        bool rejected=false;
+        try{(void)rocksolver::solve_steady_seepage(bad_model);}catch(const std::invalid_argument&){rejected=true;}
+        assert(rejected);
+    }
+    // Elevation window: a head only on the lower part of a face (a reservoir that does not reach the crest).
+    {
+        auto window_config=seepage_config;
+        window_config.seepage.boundaries[0].z_max_m=0.5;
+        auto window_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,window_config);
+        const auto window=rocksolver::solve_steady_seepage(window_model);
+        assert(window.converged);
+        bool wetted=false,dry=false;
+        for(std::size_t i=0;i<window_model.nodes.size();++i){
+            const auto& p=window_model.nodes[i].position;
+            if(std::abs(p.x)>1e-12)continue;
+            if(p.z<=0.5){assert(std::abs(window.head_m[i]-1.0)<1e-12);wetted=true;}
+            else{assert(window.head_m[i]<1.0-1e-6);dry=true;}   // above the window the face is not a head boundary
+        }
+        assert(wetted&&dry);
+        // x window: the plane z=0 restricted to x<=0.5 selects only the x=0 column of the bottom nodes
+        auto x_config=seepage_config;
+        x_config.seepage.boundaries[0]={.name="bottom west",.kind=rocksolver::HydraulicBoundaryKind::Head,
+            .selector=rocksolver::HydraulicBoundarySelector::Plane,.value=1.0,.plane_origin_m={0.0,0.0,0.0},
+            .plane_normal={0.0,0.0,1.0},.tolerance_m=1e-9,.x_max_m=0.5};
+        auto x_model=rocksolver::import_abaqus_c3d4_text(seepage_cube_inp,x_config);
+        const auto xr=rocksolver::solve_steady_seepage(x_model);
+        assert(xr.converged);
+        for(std::size_t i=0;i<x_model.nodes.size();++i){
+            const auto& p=x_model.nodes[i].position;
+            if(p.z<1e-12&&p.x<0.5)assert(std::abs(xr.head_m[i]-1.0)<1e-12);
+            else if(p.z<1e-12)assert(std::abs(xr.head_m[i]-1.0)>1e-6||p.x>0.5);   // outside the window the plane node is not held at 1
+        }
+    }
+    // Steady seepage is fully saturated: the exported saturation must be 1, not an unset zero.
+    assert(seepage.zone_saturation.size()==seepage_model.zones.size());
+    for(const double value:seepage.zone_saturation)assert(value==1.0);
+    for(const double value:seepage.nodal_saturation)assert(value==1.0);
     assert(seepage.converged);
     assert(seepage.relative_residual<1e-12);
     for(std::size_t i=0;i<seepage_model.nodes.size();++i)
@@ -1067,6 +1130,21 @@ int main() {
     };
     auto transient_model=rocksolver::import_abaqus_c3d4_text(transient_inp,transient_config);
     const auto transient=rocksolver::solve_transient_seepage(transient_model);
+    // Long hydraulic histories are thinned by an even stride when the JSON would exceed the number budget (first and last kept).
+    {
+        const auto total=transient_model.hydraulic.history.size();
+        assert(total==21);
+        const auto full_json=rocksolver::result_to_json(transient_model,rocksolver::RockResult{});
+        assert(full_json.find("\"hydraulicHistoryStride\":1,")!=std::string::npos);
+        rocksolver::set_hydraulic_history_number_budget(1.0);   // minimum of 8 snapshots is still kept
+        const auto thinned=rocksolver::result_to_json(transient_model,rocksolver::RockResult{});
+        rocksolver::set_hydraulic_history_number_budget(0.0);   // restore the default
+        assert(thinned.find("HYDRAULIC_HISTORY_THINNED_STRIDE_3")!=std::string::npos);   // (21-1+6)/7 -> stride 3
+        assert(thinned.find("\"hydraulicHistoryTotal\":21")!=std::string::npos);
+        const auto count=[&](const std::string& json){std::size_t n=0,at=0;while((at=json.find("\"timeS\":",at))!=std::string::npos){++n;++at;}return n;};
+        assert(count(full_json)==21);
+        assert(count(thinned)==8);   // indices 0,3,6,9,12,15,18 and the last (20)
+    }
     assert(transient.converged);
     assert(transient.history.size()==21);
     assert(std::abs(transient.history.front().time_s)<1e-15);
@@ -1470,6 +1548,93 @@ int main() {
                mean_saturation(rainfall.history.front().zone_saturation));
     }
 
+    // Sharp wetting front in a dry 40 m column (alpha 2 1/m, psi0 = -60 m, rainfall above K, dt 6000 s): the Picard iteration
+    // limit cycles at this step size.  Late-iteration under-relaxation reduces the number of step cuts the solver needs, and
+    // both variants still reach the requested times with one history entry per requested step.
+    {
+        std::ostringstream o;o<<"*NODE\n";
+        const auto id=[](int i,int j,int k){return 1+i+2*(j+2*k);};
+        const int nz=40;
+        for(int k=0;k<=nz;++k)for(int j=0;j<2;++j)for(int i=0;i<2;++i)o<<id(i,j,k)<<", "<<i<<", "<<j<<", "<<k<<"\n";
+        o<<"*ELEMENT, TYPE=C3D4, ELSET=SLOPE_REGION_001\n";
+        const int kuhn[6][4]={{0,1,3,7},{0,1,5,7},{0,2,3,7},{0,2,6,7},{0,4,5,7},{0,4,6,7}};
+        int element=0;
+        for(int k=0;k<nz;++k)for(const auto& tet:kuhn){o<<++element;for(int c:tet)o<<", "<<id(c&1,(c>>1)&1,k+((c>>2)&1));o<<"\n";}
+        const auto column_inp=o.str();
+        const auto run_column=[&](bool damping){
+            auto c=rainfall_config;
+            c.seepage.duration_s=36000.0;c.seepage.time_step_s=6000.0;c.seepage.initial_head_m=-60.0;
+            c.seepage.conductivity_m_s={{{1e-6,1e-6,1e-6,0,0,0}}};
+            c.seepage.unsaturated_materials={{.porosity=0.3,.residual_saturation=0.05,.van_genuchten_alpha_1_m=2.0,.van_genuchten_n=2.0,.mualem_l=0.5}};
+            c.seepage.boundaries={{.name="rain",.kind=rocksolver::HydraulicBoundaryKind::Rainfall,.selector=rocksolver::HydraulicBoundarySelector::ZMax,.value=1e-5}};
+            c.seepage.nonlinear_max_iterations=50;c.seepage.nonlinear_relative_tolerance=1e-6;
+            rocksolver::set_picard_damping_enabled(damping);
+            auto m=rocksolver::import_abaqus_c3d4_text(column_inp,c);
+            auto r=rocksolver::solve_unsaturated_seepage(m);
+            rocksolver::set_picard_damping_enabled(true);
+            return r;
+        };
+        const auto undamped=run_column(false),damped=run_column(true);
+        assert(undamped.converged&&damped.converged);
+        assert(undamped.history.size()==7&&damped.history.size()==7);
+        assert(std::abs(damped.history.back().time_s-36000.0)<1e-9);
+        assert(undamped.time_step_cuts>=1);
+        assert(damped.time_step_cuts<undamped.time_step_cuts);
+        // the unsaturated solver reports the outward boundary flux of every node; its sum is the net outflow of the step
+        assert(damped.nodal_boundary_outward_flux_m3_s.size()==damped.head_m.size());
+        double flux_sum=0.0,flux_scale=1.0e-30;
+        for(const double value:damped.nodal_boundary_outward_flux_m3_s){flux_sum+=value;flux_scale=std::max(flux_scale,std::abs(value));}
+        assert(std::abs(flux_sum-damped.net_outflow_m3_s)<=1.0e-9*flux_scale+1.0e-18);
+        assert(damped.history.back().nodal_boundary_outward_flux_m3_s.size()==damped.head_m.size());
+    }
+
+    // Steady infiltration into a 20 m unsaturated column (van Genuchten-Mualem, water table at the bottom, rain below K at the top),
+    // marched to steady state with large steps, against an independent RK4 integration of the steady Richards equation
+    // dpsi/dz = q/K(psi) - 1: the top pressure head matches the K(psi)=q asymptote to 1e-3 m and the whole profile to 0.03 m.
+    {
+        const int nz=40;const double dz=0.5;
+        std::ostringstream o;o<<"*NODE\n";
+        const auto id=[](int i,int j,int k){return 1+i+2*(j+2*k);};
+        for(int k=0;k<=nz;++k)for(int j=0;j<2;++j)for(int i=0;i<2;++i)o<<id(i,j,k)<<", "<<i<<", "<<j<<", "<<k*dz<<"\n";
+        o<<"*ELEMENT, TYPE=C3D4, ELSET=SLOPE_REGION_001\n";
+        const int kuhn[6][4]={{0,1,3,7},{0,1,5,7},{0,2,3,7},{0,2,6,7},{0,4,5,7},{0,4,6,7}};
+        int element=0;
+        for(int k=0;k<nz;++k)for(const auto& tet:kuhn){o<<++element;for(int c:tet)o<<", "<<id(c&1,(c>>1)&1,k+((c>>2)&1));o<<"\n";}
+        const double ks=1e-6,alpha=0.5,n_vg=2.0,l=0.5,sr=0.05,q=2e-7,height=nz*dz;
+        auto c=rainfall_config;
+        c.seepage.duration_s=8.0e7;c.seepage.time_step_s=1.0e6;c.seepage.initial_head_m=0.0;
+        c.seepage.conductivity_m_s={{{ks,ks,ks,0,0,0}}};
+        c.seepage.unsaturated_materials={{.porosity=0.3,.residual_saturation=sr,.van_genuchten_alpha_1_m=alpha,.van_genuchten_n=n_vg,.mualem_l=l}};
+        c.seepage.boundaries={
+            {.name="water table",.kind=rocksolver::HydraulicBoundaryKind::Head,.selector=rocksolver::HydraulicBoundarySelector::ZMin,.value=0.0},
+            {.name="rain",.kind=rocksolver::HydraulicBoundaryKind::Rainfall,.selector=rocksolver::HydraulicBoundarySelector::ZMax,.value=q}};
+        c.seepage.nonlinear_max_iterations=100;c.seepage.nonlinear_relative_tolerance=1e-9;
+        auto m=rocksolver::import_abaqus_c3d4_text(o.str(),c);
+        const auto r=rocksolver::solve_unsaturated_seepage(m);
+        // reference: downward flux q = K(psi)(1 + dpsi/dz) ... i.e. dpsi/dz = q/K(psi) - 1, psi(0)=0, van Genuchten-Mualem K
+        const double mm=1.0-1.0/n_vg;
+        const auto kfun=[&](double psi){
+            if(psi>=0.0)return ks;
+            const double se=std::pow(1.0+std::pow(alpha*(-psi),n_vg),-mm);
+            const double inner=1.0-std::pow(1.0-std::pow(se,1.0/mm),mm);
+            return ks*std::pow(se,l)*inner*inner;};
+        const auto slope=[&](double psi){return q/kfun(psi)-1.0;};
+        std::vector<double> reference;double psi=0.0;const int sub=400;
+        reference.push_back(psi);
+        for(int k=0;k<nz;++k){const double h=dz/sub;for(int i=0;i<sub;++i){
+            const double k1=slope(psi),k2=slope(psi+0.5*h*k1),k3=slope(psi+0.5*h*k2),k4=slope(psi+h*k3);psi+=h*(k1+2*k2+2*k3+k4)/6.0;}
+            reference.push_back(psi);}
+        double worst=0.0;
+        for(std::size_t node=0;node<m.nodes.size();++node){
+            const double z=m.nodes[node].position.z;const int k=static_cast<int>(std::lround(z/dz));
+            const double err=std::abs((r.head_m[node]-z)-reference[k]);
+            worst=std::max(worst,err);
+        }
+        assert(r.converged);
+        assert(std::abs((r.head_m[m.nodes.size()-1]-height)-reference.back())<1e-3);   // unit-gradient asymptote K(psi)=q
+        assert(worst<0.03);                                                           // 0.5 m linear tets vs an RK4 reference
+        assert(r.relative_mass_balance_error<1e-6);
+    }
     // Automatic time-step cutting: a step whose Picard iteration cannot converge within the iteration limit is
     // halved (down to dt/64) and still yields exactly one history entry at the requested time.
     {
